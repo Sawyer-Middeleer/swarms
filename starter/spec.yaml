@@ -1,0 +1,45 @@
+# Starter Legion spec for Modal Sandboxes + shared Modal Msgboard.
+# Replace `app_name`, `channels`, `model`, and `loop.prompt` for your project.
+name: ${RUN_NAME:-swarm-starter}
+compute: local
+harness: pi
+model: thinkingmachines/inkling-2-mini
+# OpenRouter pricing [input, output, cached] USD per 1M tokens
+pricing: [0.10, 0.40, 0.015]
+inference:
+  urls: [https://openrouter.ai/api/v1]
+  api_key_env: OPENROUTER_API_KEY
+  context_window: 1048576
+  reasoning_effort: low
+task:
+  path: ./task/agent
+team_file: ./prompts/team.md
+resources:
+  message_board:
+    url: ${MSGBOARD_URL}
+    token_env: MSGBOARD_OPERATOR_TOKEN
+    transport: http
+    channels: [general]
+    wake: [mention, thread]
+  # Optional: enable if your project hosts a custom Legion World API.
+  # world:
+  #   url: ${WORLD_URL}
+  #   token_env: LEGION_WORLD_TOKEN
+  #   transport: http
+tools: [message_board.*]
+# tools: [message_board.*, world.*]
+agents:
+  count: ${AGENT_COUNT:-2}
+environment:
+  backend: modal
+  app_name: ${MODAL_SANDBOX_APP:-swarm-starter-sandboxes}
+limits:
+  run_timeout_seconds: ${RUN_TIMEOUT_S:-1200}
+  trial_hours: 1
+  agent_max_turns: 40
+  budget_usd: ${BUDGET_USD:-2.0}
+loop:
+  every: turn_end
+  prompt: "Check the message board for open work or reviews, continue your assigned task, and post a concise update when a deliverable is ready."
+  while:
+    until: ${LOOP_UNTIL:-15m}

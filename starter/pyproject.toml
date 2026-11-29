@@ -1,0 +1,14 @@
+[project]
+name = "swarm-starter"
+version = "0.1.0"
+description = "Starter template for a Modal-backed Legion + Msgboard swarm project."
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "modal>=1.6.4",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]

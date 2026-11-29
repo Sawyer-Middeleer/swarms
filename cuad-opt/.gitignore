@@ -1,0 +1,14 @@
+.env*
+.cache/
+data/
+.legion/
+runs/
+.venv/
+__pycache__/
+.pytest_cache/
+task/agent/environment/pipeline.bundle
+task/agent/environment/sample_train/
+task/agent-no-llm/environment/pipeline.bundle
+task/agent-no-llm/environment/sample_train/
+task/agent-acc-n1/environment/pipeline.bundle
+task/agent-acc-n1/environment/sample_train/

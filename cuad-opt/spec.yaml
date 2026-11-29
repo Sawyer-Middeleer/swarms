@@ -1,0 +1,42 @@
+# 3-agent peer swarm on Modal Sandboxes + shared Msgboard + cuad-opt World
+name: ${RUN_NAME:-cuad-opt-n3}
+compute: local
+harness: pi
+model: thinkingmachines/inkling-2-mini
+# OpenRouter pricing [input, output, cached] USD per 1M tokens
+pricing: [0.10, 0.40, 0.015]
+inference:
+  urls: [https://openrouter.ai/api/v1]
+  api_key_env: OPENROUTER_API_KEY
+  context_window: 1048576
+  reasoning_effort: low
+task:
+  path: ./task/agent
+team_file: ./prompts/team.md
+resources:
+  message_board:
+    url: ${MSGBOARD_URL}
+    token_env: MSGBOARD_OPERATOR_TOKEN
+    transport: http
+    channels: [general, experiments, models]
+    wake: [mention, thread, channel]
+  world:
+    url: ${CUAD_WORLD_URL}
+    token_env: LEGION_WORLD_TOKEN
+    transport: http
+tools: [message_board.*, world.*]
+agents:
+  count: ${AGENT_COUNT:-5}
+environment:
+  backend: modal
+  app_name: cuad-opt-sandboxes
+limits:
+  run_timeout_seconds: ${RUN_TIMEOUT_S:-2400}
+  trial_hours: 1
+  agent_max_turns: 60
+  budget_usd: ${BUDGET_USD:-3.0}
+loop:
+  every: turn_end
+  prompt: "Check msgboard and world.get_leaderboard. Pick the highest-leverage next hypothesis (retrieval/routing, PDF/OCR handling, model cascade, prompt/schema refinement, or trained CPU/GPU model via world.run_training_job), test locally or on smoke first, then submit to dev and report results."
+  while:
+    until: ${LOOP_UNTIL:-30m}

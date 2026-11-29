@@ -1,0 +1,118 @@
+default_preset: core_15
+
+presets:
+  core_15:
+    - name: Parties
+      description: The two or more legal entities or individuals who signed and are bound by the contract.
+    - name: Agreement Date
+      description: The date of the contract (execution or signing date).
+    - name: Effective Date
+      description: The date when the contract becomes legally effective.
+    - name: Expiration Date
+      description: The date on which the contract's initial term will expire.
+    - name: Renewal Term
+      description: What the renewal term is after the initial term expires (automatic or optional renewal duration).
+    - name: Notice Period To Terminate Renewal
+      description: The notice period required to terminate or opt out of contract renewal.
+    - name: Governing Law
+      description: Which state or country's law governs the interpretation and enforcement of the contract.
+    - name: Termination For Convenience
+      description: Whether a party can terminate the contract without cause (solely by giving notice or waiting a period of time).
+    - name: Cap On Liability
+      description: Whether there is a cap on a party's liability (e.g., dollar cap or fees-paid cap) upon breach of contract.
+    - name: Uncapped Liability
+      description: Whether a party's liability is uncapped for specific breaches or carved out from the liability cap.
+    - name: Change Of Control
+      description: Whether one party has the right to terminate or consent upon a merger, acquisition, or change of control of the counterparty.
+    - name: Anti-Assignment
+      description: Whether consent or notice is required if the contract is assigned to a third party.
+    - name: Non-Compete
+      description: Restriction on the ability of a party to compete with the counterparty or operate in a certain geography or business.
+    - name: Exclusivity
+      description: Exclusive dealing commitment with the counterparty for goods, services, or territory.
+    - name: Audit Rights
+      description: Right of a party to audit the books, records, or physical locations of the counterparty to verify compliance.
+
+  all_41:
+    - name: Document Name
+      description: The name of the contract.
+    - name: Parties
+      description: The two or more parties who signed the contract.
+    - name: Agreement Date
+      description: The date of the contract.
+    - name: Effective Date
+      description: The date when the contract is effective.
+    - name: Expiration Date
+      description: The date on which the contract's initial term expires.
+    - name: Renewal Term
+      description: Renewal term after the initial term expires.
+    - name: Notice Period To Terminate Renewal
+      description: Notice period required to terminate renewal.
+    - name: Governing Law
+      description: State or country law governing interpretation of the contract.
+    - name: Most Favored Nation
+      description: Third-party parity clause ensuring terms at least as favorable as offered to others.
+    - name: Competitive Restriction Exception
+      description: Exceptions or carve-outs to non-compete, exclusivity, or no-solicit restrictions.
+    - name: Non-Compete
+      description: Restriction on competing with the counterparty.
+    - name: Exclusivity
+      description: Exclusive dealing commitment with the counterparty.
+    - name: No-Solicit Of Customers
+      description: Restriction on soliciting customers of the counterparty.
+    - name: No-Solicit Of Employees
+      description: Restriction on soliciting or hiring employees of the counterparty.
+    - name: Non-Disparagement
+      description: Requirement not to disparage the counterparty.
+    - name: Termination For Convenience
+      description: Right to terminate the contract without cause.
+    - name: Rofr/Rofo/Rofn
+      description: Right of first refusal, first offer, or first negotiation.
+    - name: Change Of Control
+      description: Termination or consent right upon change of control.
+    - name: Anti-Assignment
+      description: Restriction or consent requirement for assignment to a third party.
+    - name: Revenue/Profit Sharing
+      description: Obligation to share revenue or profit with the counterparty.
+    - name: Price Restrictions
+      description: Restriction on raising or lowering prices.
+    - name: Minimum Commitment
+      description: Minimum purchase, order, or spend commitment.
+    - name: Volume Restriction
+      description: Fee increase or consent requirement upon exceeding usage or volume thresholds.
+    - name: Ip Ownership Assignment
+      description: Assignment of intellectual property created under the contract.
+    - name: Joint Ip Ownership
+      description: Joint or shared ownership of created intellectual property.
+    - name: License Grant
+      description: Grant of a license to use intellectual property or technology.
+    - name: Non-Transferable License
+      description: Restriction prohibiting transfer or sublicensing of a license.
+    - name: Affiliate License-Licensor
+      description: License grant covering affiliates of the licensor.
+    - name: Affiliate License-Licensee
+      description: License grant extending usage rights to affiliates of the licensee.
+    - name: Unlimited/All-You-Can-Eat-License
+      description: Enterprise or unlimited usage license grant.
+    - name: Irrevocable Or Perpetual License
+      description: License grant that is irrevocable or perpetual.
+    - name: Source Code Escrow
+      description: Requirement to deposit source code in escrow.
+    - name: Post-Termination Services
+      description: Transition or support obligations continuing after contract termination.
+    - name: Audit Rights
+      description: Right to audit records or facilities to ensure compliance.
+    - name: Uncapped Liability
+      description: Uncapped liability or carve-outs from liability caps.
+    - name: Cap On Liability
+      description: Monetary or fee-based cap on contractual liability.
+    - name: Liquidated Damages
+      description: Pre-agreed fixed damages for breach or termination.
+    - name: Warranty Duration
+      description: Duration of any warranty provided under the contract.
+    - name: Insurance
+      description: Requirement to maintain specified insurance coverage.
+    - name: Covenant Not To Sue
+      description: Agreement not to contest validity or sue over specified claims or IP.
+    - name: Third Party Beneficiary
+      description: Whether a non-signing third party has rights to enforce the contract.

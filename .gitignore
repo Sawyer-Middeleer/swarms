@@ -1,0 +1,27 @@
+# OS & editor
+.DS_Store
+*.swp
+*.swo
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Secrets & credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Upstream Hugging Face repos (bootstrapped via ./scripts/bootstrap.sh)
+/legion/
+/msgboard/
+
+# Local run logs & caches
+.legion/
+.cache/
