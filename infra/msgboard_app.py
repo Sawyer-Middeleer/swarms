@@ -181,133 +181,23 @@ def build_msgboard_asgi(
                 return
             wipe = bool(body.get("wipe", True))
 
-            prev_run = service._run_id
-            prev_board = service._board
-            prev_inner = service._inner
-            prev_lifespan = service._inner_lifespan
+            async with rwlock.writer():
+                prev_run = service._run_id
+                prev_board = service._board
+                prev_inner = service._inner
+                prev_lifespan = service._inner_lifespan
 
-            if new_run != prev_run:
-
-                def _prepare_new() -> tuple[Any, Any]:
-                    with service._lock:
+                if new_run != prev_run:
+                    with tempfile.TemporaryDirectory(prefix="msgboard-reset-backup-") as backup_tmp:
+                        backup_vol = Path(backup_tmp) / "vol"
+                        backup_local = Path(backup_tmp) / "local"
                         vol_dir = service.vol_root / new_run
                         local_dir = service.local_root / new_run
-                        with tempfile.TemporaryDirectory(prefix="msgboard-reset-backup-") as backup_tmp:
-                            backup_vol = Path(backup_tmp) / "vol"
-                            backup_local = Path(backup_tmp) / "local"
-                            had_vol = vol_dir.exists()
-                            had_local = local_dir.exists()
-                            if had_vol:
-                                shutil.copytree(vol_dir, backup_vol, dirs_exist_ok=True)
-                            if had_local:
-                                shutil.copytree(local_dir, backup_local, dirs_exist_ok=True)
-                            try:
-                                if wipe and vol_dir.exists():
-                                    shutil.rmtree(vol_dir)
-                                service._run_id = new_run
-                                service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
-                                new_board = service._board
-                                new_inner = service._inner
-                                commit_fn()
-                                return new_board, new_inner
-                            except Exception:
-                                cand_board = service._board
-                                if cand_board is not None and cand_board is not prev_board:
-                                    try:
-                                        cand_board.close()
-                                    except Exception:
-                                        pass
-                                service._run_id = prev_run
-                                service._board = prev_board
-                                service._inner = prev_inner
-                                if local_dir.exists():
-                                    shutil.rmtree(local_dir, ignore_errors=True)
-                                if had_local and backup_local.exists():
-                                    shutil.copytree(backup_local, local_dir, dirs_exist_ok=True)
-                                if vol_dir.exists():
-                                    shutil.rmtree(vol_dir, ignore_errors=True)
-                                if had_vol and backup_vol.exists():
-                                    shutil.copytree(backup_vol, vol_dir, dirs_exist_ok=True)
-                                raise
+                        had_vol = False
+                        had_local = False
+                        prev_closed = False
 
-                def _finalize_prev(new_board: Any, new_inner: Any) -> None:
-                    with service._lock:
-                        service._run_id = prev_run
-                        service._board = prev_board
-                        service._snapshot()
-                        if prev_board is not None:
-                            prev_board.close()
-                        service._run_id = new_run
-                        service._board = new_board
-                        service._inner = new_inner
-                        (service.vol_root / "active_run.txt").write_text(new_run, encoding="utf-8")
-
-                async with rwlock.writer():
-                    new_board, new_inner = await asyncio.to_thread(_prepare_new)
-                    if prev_lifespan is not None:
-                        await prev_lifespan.__aexit__(None, None, None)
-                        service._inner_lifespan = None
-                    await asyncio.to_thread(_finalize_prev, new_board, new_inner)
-                    new_lifespan = new_inner.router.lifespan_context(new_inner)
-                    try:
-                        await new_lifespan.__aenter__()
-                    except Exception:
-
-                        def _rollback_after_lifespan() -> None:
-                            with service._lock:
-                                if new_board is not None:
-                                    try:
-                                        new_board.close()
-                                    except Exception:
-                                        pass
-                                service._run_id = prev_run
-                                (service.vol_root / "active_run.txt").write_text(prev_run, encoding="utf-8")
-                                service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
-
-                        await asyncio.to_thread(_rollback_after_lifespan)
-                        rb_lifespan = service._inner.router.lifespan_context(service._inner)
-                        await rb_lifespan.__aenter__()
-                        service._inner_lifespan = rb_lifespan
-                        raise
-                    service._inner_lifespan = new_lifespan
-            else:
-                # Same run_id: release SQLite/lock files before wiping/reopening, and restore previous board on failure.
-                with tempfile.TemporaryDirectory(prefix="msgboard-same-backup-") as backup_tmp:
-                    backup_vol = Path(backup_tmp) / "vol"
-                    backup_local = Path(backup_tmp) / "local"
-                    vol_dir = service.vol_root / prev_run
-                    local_dir = service.local_root / prev_run
-
-                    def _close_and_backup() -> tuple[bool, bool]:
-                        with service._lock:
-                            service._snapshot()
-                            if prev_board is not None:
-                                prev_board.close()
-                                service._board = None
-                            had_vol = vol_dir.exists()
-                            had_local = local_dir.exists()
-                            if had_vol:
-                                shutil.copytree(vol_dir, backup_vol, dirs_exist_ok=True)
-                            if had_local:
-                                shutil.copytree(local_dir, backup_local, dirs_exist_ok=True)
-                            return had_vol, had_local
-
-                    def _reset_same() -> None:
-                        with service._lock:
-                            if wipe and vol_dir.exists():
-                                shutil.rmtree(vol_dir)
-                            (service.vol_root / "active_run.txt").write_text(new_run, encoding="utf-8")
-                            service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
-                            commit_fn()
-
-                    def _restore_same(had_vol: bool, had_local: bool) -> None:
-                        with service._lock:
-                            if service._board is not None:
-                                try:
-                                    service._board.close()
-                                except Exception:
-                                    pass
-                                service._board = None
+                        def _restore_new_dirs() -> None:
                             if local_dir.exists():
                                 shutil.rmtree(local_dir, ignore_errors=True)
                             if had_local and backup_local.exists():
@@ -316,22 +206,174 @@ def build_msgboard_asgi(
                                 shutil.rmtree(vol_dir, ignore_errors=True)
                             if had_vol and backup_vol.exists():
                                 shutil.copytree(backup_vol, vol_dir, dirs_exist_ok=True)
-                            service._run_id = prev_run
-                            (service.vol_root / "active_run.txt").write_text(prev_run, encoding="utf-8")
-                            service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
 
-                    async with rwlock.writer():
+                        def _prepare_new() -> tuple[Any, Any]:
+                            nonlocal had_vol, had_local
+                            with service._lock:
+                                had_vol = vol_dir.exists()
+                                had_local = local_dir.exists()
+                                if had_vol:
+                                    shutil.copytree(vol_dir, backup_vol, dirs_exist_ok=True)
+                                if had_local:
+                                    shutil.copytree(local_dir, backup_local, dirs_exist_ok=True)
+                                try:
+                                    if wipe and vol_dir.exists():
+                                        shutil.rmtree(vol_dir)
+                                    service._run_id = new_run
+                                    service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
+                                    new_board = service._board
+                                    new_inner = service._inner
+                                    commit_fn()
+                                    return new_board, new_inner
+                                except Exception:
+                                    cand_board = service._board
+                                    if cand_board is not None and cand_board is not prev_board:
+                                        try:
+                                            cand_board.close()
+                                        except Exception:
+                                            pass
+                                    _restore_new_dirs()
+                                    raise
+                                finally:
+                                    service._run_id = prev_run
+                                    service._board = prev_board
+                                    service._inner = prev_inner
+
+                        def _finalize_prev(new_board: Any, new_inner: Any) -> None:
+                            nonlocal prev_closed
+                            with service._lock:
+                                service._run_id = prev_run
+                                service._board = prev_board
+                                service._snapshot()
+                                if prev_board is not None:
+                                    prev_board.close()
+                                    prev_closed = True
+                                service._run_id = new_run
+                                service._board = new_board
+                                service._inner = new_inner
+                                (service.vol_root / "active_run.txt").write_text(new_run, encoding="utf-8")
+
+                        new_board, new_inner = await asyncio.to_thread(_prepare_new)
                         if prev_lifespan is not None:
-                            await prev_lifespan.__aexit__(None, None, None)
-                            service._inner_lifespan = None
-                        had_vol, had_local = await asyncio.to_thread(_close_and_backup)
+                            try:
+                                await prev_lifespan.__aexit__(None, None, None)
+                            except Exception:
+
+                                def _cleanup_new_on_exit_err() -> None:
+                                    with service._lock:
+                                        if new_board is not None and new_board is not prev_board:
+                                            try:
+                                                new_board.close()
+                                            except Exception:
+                                                pass
+                                        _restore_new_dirs()
+
+                                await asyncio.to_thread(_cleanup_new_on_exit_err)
+                                raise
+                            finally:
+                                service._inner_lifespan = None
                         try:
+                            await asyncio.to_thread(_finalize_prev, new_board, new_inner)
+                            new_lifespan = new_inner.router.lifespan_context(new_inner)
+                            await new_lifespan.__aenter__()
+                        except Exception:
+
+                            def _rollback_after_lifespan() -> None:
+                                with service._lock:
+                                    if new_board is not None and new_board is not prev_board:
+                                        try:
+                                            new_board.close()
+                                        except Exception:
+                                            pass
+                                    _restore_new_dirs()
+                                    service._run_id = prev_run
+                                    if prev_closed:
+                                        (service.vol_root / "active_run.txt").write_text(prev_run, encoding="utf-8")
+                                        service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
+                                    else:
+                                        service._board = prev_board
+                                        service._inner = prev_inner
+
+                            await asyncio.to_thread(_rollback_after_lifespan)
+                            rb_lifespan = service._inner.router.lifespan_context(service._inner)
+                            await rb_lifespan.__aenter__()
+                            service._inner_lifespan = rb_lifespan
+                            raise
+                        service._inner_lifespan = new_lifespan
+                else:
+                    # Same run_id: release SQLite/lock files before wiping/reopening, and restore previous board on failure.
+                    with tempfile.TemporaryDirectory(prefix="msgboard-same-backup-") as backup_tmp:
+                        backup_vol = Path(backup_tmp) / "vol"
+                        backup_local = Path(backup_tmp) / "local"
+                        vol_dir = service.vol_root / prev_run
+                        local_dir = service.local_root / prev_run
+                        had_vol = False
+                        had_local = False
+                        backup_ok = False
+                        prev_closed = False
+
+                        def _close_and_backup() -> None:
+                            nonlocal had_vol, had_local, backup_ok, prev_closed
+                            with service._lock:
+                                service._snapshot()
+                                if prev_board is not None:
+                                    prev_board.close()
+                                    service._board = None
+                                    prev_closed = True
+                                had_vol = vol_dir.exists()
+                                had_local = local_dir.exists()
+                                if had_vol:
+                                    shutil.copytree(vol_dir, backup_vol, dirs_exist_ok=True)
+                                if had_local:
+                                    shutil.copytree(local_dir, backup_local, dirs_exist_ok=True)
+                                backup_ok = True
+
+                        def _reset_same() -> None:
+                            with service._lock:
+                                if wipe and vol_dir.exists():
+                                    shutil.rmtree(vol_dir)
+                                (service.vol_root / "active_run.txt").write_text(new_run, encoding="utf-8")
+                                service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
+                                commit_fn()
+
+                        def _restore_same() -> None:
+                            with service._lock:
+                                if service._board is not None:
+                                    try:
+                                        service._board.close()
+                                    except Exception:
+                                        pass
+                                    service._board = None
+                                if backup_ok:
+                                    if local_dir.exists():
+                                        shutil.rmtree(local_dir, ignore_errors=True)
+                                    if had_local and backup_local.exists():
+                                        shutil.copytree(backup_local, local_dir, dirs_exist_ok=True)
+                                    if vol_dir.exists():
+                                        shutil.rmtree(vol_dir, ignore_errors=True)
+                                    if had_vol and backup_vol.exists():
+                                        shutil.copytree(backup_vol, vol_dir, dirs_exist_ok=True)
+                                service._run_id = prev_run
+                                (service.vol_root / "active_run.txt").write_text(prev_run, encoding="utf-8")
+                                if prev_closed or service._board is None:
+                                    service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
+                                else:
+                                    service._board = prev_board
+                                    service._inner = prev_inner
+
+                        if prev_lifespan is not None:
+                            try:
+                                await prev_lifespan.__aexit__(None, None, None)
+                            finally:
+                                service._inner_lifespan = None
+                        try:
+                            await asyncio.to_thread(_close_and_backup)
                             await asyncio.to_thread(_reset_same)
                             new_lifespan = service._inner.router.lifespan_context(service._inner)
                             await new_lifespan.__aenter__()
                             service._inner_lifespan = new_lifespan
                         except Exception:
-                            await asyncio.to_thread(_restore_same, had_vol, had_local)
+                            await asyncio.to_thread(_restore_same)
                             rb_lifespan = service._inner.router.lifespan_context(service._inner)
                             await rb_lifespan.__aenter__()
                             service._inner_lifespan = rb_lifespan

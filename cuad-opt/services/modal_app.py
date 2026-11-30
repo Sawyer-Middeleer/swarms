@@ -59,6 +59,14 @@ def _rmtree_force(path: Path) -> None:
     shutil.rmtree(path, onexc=_onexc)
 
 
+def _copy2_force(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, follow_symlinks: bool = True) -> Any:
+    """Copy file metadata+data, clearing read-only mode on an existing destination if needed."""
+    dst_path = Path(dst)
+    if dst_path.exists() and not dst_path.is_dir():
+        os.chmod(dst_path, 0o700)
+    return shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+
+
 def validate_artifact_name(name: Any) -> str:
     """Validate artifact names so they cannot escape `/vol/artifacts/<run_id>/`."""
     if not isinstance(name, str) or not _ARTIFACT_NAME_RE.fullmatch(name):
@@ -731,7 +739,7 @@ class WorldService:
         dst = self.local_root / "runs" / self._run_id
         if src.exists():
             if dst.exists():
-                shutil.rmtree(dst)
+                _rmtree_force(dst)
             shutil.copytree(src, dst)
 
     def _persist_to_vol(self) -> None:
@@ -741,7 +749,12 @@ class WorldService:
             if (run_local / "world.db").exists():
                 _sqlite_backup(run_local / "world.db", run_vol / "world.db")
             if (run_local / "pipeline.git").exists():
-                shutil.copytree(run_local / "pipeline.git", run_vol / "pipeline.git", dirs_exist_ok=True)
+                shutil.copytree(
+                    run_local / "pipeline.git",
+                    run_vol / "pipeline.git",
+                    dirs_exist_ok=True,
+                    copy_function=_copy2_force,
+                )
             if (run_local / "events.jsonl").exists():
                 run_vol.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(run_local / "events.jsonl", run_vol / "events.jsonl")
@@ -1102,7 +1115,7 @@ def build_world_asgi(
                             out_toks = int(usage.get("output_tokens") or 0)
                     except Exception:
                         pass
-                    if not parsed_ok and up.status_code < 400 and getattr(up, "content", b""):
+                    if not parsed_ok and up.status_code < 400:
                         await JSONResponse(
                             {
                                 "error": {
@@ -1222,7 +1235,7 @@ def build_world_asgi(
                     cost_usd = 0.0
                     cold_cost_usd = 0.0
                     usage, parsed_ok = _extract_openrouter_usage(up)
-                    if not parsed_ok and up.status_code < 400 and getattr(up, "content", b""):
+                    if not parsed_ok and up.status_code < 400 and up.status_code != 204 and method != "HEAD":
                         await JSONResponse(
                             {
                                 "error": {

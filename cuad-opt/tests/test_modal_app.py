@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -647,3 +649,252 @@ async def test_gpu_docling_rejects_invalid_pages_elements(tmp_path: Path) -> Non
     for bad_direct in (["bad"], [None], ["1"], [True], [0], []):
         with pytest.raises(ValueError):
             modal_app.parse_pdf_docling_gpu.local("pdfs/dev_0000.pdf", pages=bad_direct)  # type: ignore[arg-type]
+
+
+async def test_concurrent_world_resets_serialize_and_preserve_live_world_on_failure(tmp_path: Path) -> None:
+    eval_started = threading.Event()
+    allow_eval_finish = threading.Event()
+
+    def blocking_eval_runner(
+        *,
+        repo_tar: bytes,
+        docs: list[dict[str, Any]],
+        clauses: list[dict[str, str]],
+        eval_id: str,
+        eval_token: str,
+        proxy_base_url: str,
+        world_base_url: str,
+        extra_env: dict[str, str],
+    ) -> list[DocEvalOutcome]:
+        eval_started.set()
+        assert allow_eval_finish.wait(timeout=5.0), "timed out waiting for eval gate"
+        return [
+            DocEvalOutcome(
+                doc_id=docs[0]["doc_id"],
+                predictions={"Governing Law": ["Governed by Delaware law"]},
+                elapsed_s=0.1,
+            )
+        ]
+
+    svc = _StubWorldService(tmp_path, eval_runner=blocking_eval_runner)
+    seed_bundle = _make_seed_bundle(tmp_path)
+    svc._world.seed_from_bundle_bytes(seed_bundle)
+    asgi = modal_app.build_world_asgi(svc)
+    admin_headers = {"X-World-Token": svc.admin_token}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        # 1. Both concurrent resets succeed (run-initial -> run-2 -> run-3).
+        eval_started.clear()
+        allow_eval_finish.clear()
+        eval_task = asyncio.create_task(
+            client.post(
+                "/_admin/eval_split",
+                headers=admin_headers,
+                json={"candidate_id": "cand-1", "patch": "", "split": "smoke", "parent_id": "main"},
+            )
+        )
+        while not eval_started.is_set():
+            await asyncio.sleep(0.01)
+
+        r_a = asyncio.create_task(
+            client.post("/_admin/reset", params={"run_id": "run-2"}, headers=admin_headers, content=seed_bundle)
+        )
+        r_b = asyncio.create_task(
+            client.post("/_admin/reset", params={"run_id": "run-3"}, headers=admin_headers, content=seed_bundle)
+        )
+        await asyncio.sleep(0.05)
+        assert svc._rwlock._writers_waiting == 2
+
+        allow_eval_finish.set()
+        eval_resp, resp_a, resp_b = await asyncio.gather(eval_task, r_a, r_b)
+        assert eval_resp.status_code == 200
+        assert resp_a.status_code == 200 and resp_a.json()["run_id"] == "run-2"
+        assert resp_b.status_code == 200 and resp_b.json()["run_id"] == "run-3"
+        assert svc._world.run_id == "run-3"
+        assert (await client.get("/healthz")).json()["run_id"] == "run-3"
+        assert (await client.get("/_admin/state", headers=admin_headers)).json()["run_id"] == "run-3"
+
+        # 2. First concurrent reset succeeds (run-4), second fails on new run_id (broken-run).
+        eval_started.clear()
+        allow_eval_finish.clear()
+        eval_task_2 = asyncio.create_task(
+            client.post(
+                "/_admin/eval_split",
+                headers=admin_headers,
+                json={"candidate_id": "cand-2", "patch": "", "split": "smoke", "parent_id": "main"},
+            )
+        )
+        while not eval_started.is_set():
+            await asyncio.sleep(0.01)
+
+        r_ok = asyncio.create_task(
+            client.post("/_admin/reset", params={"run_id": "run-4"}, headers=admin_headers, content=seed_bundle)
+        )
+        r_bad = asyncio.create_task(
+            client.post(
+                "/_admin/reset",
+                params={"run_id": "broken-run"},
+                headers=admin_headers,
+                content=b"not-a-valid-git-bundle",
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert svc._rwlock._writers_waiting == 2
+
+        allow_eval_finish.set()
+        eval_resp_2, resp_ok = await asyncio.gather(eval_task_2, r_ok)
+        assert eval_resp_2.status_code == 200
+        assert resp_ok.status_code == 200 and resp_ok.json()["run_id"] == "run-4"
+        with pytest.raises(subprocess.CalledProcessError):
+            await r_bad
+        assert svc._world.run_id == "run-4"
+        assert (await client.get("/healthz")).json()["run_id"] == "run-4"
+        assert (await client.get("/_admin/state", headers=admin_headers)).json()["run_id"] == "run-4"
+
+        # 3. First concurrent reset succeeds (run-5), second fails targeting the SAME run_id (run-5).
+        eval_started.clear()
+        allow_eval_finish.clear()
+        eval_task_3 = asyncio.create_task(
+            client.post(
+                "/_admin/eval_split",
+                headers=admin_headers,
+                json={"candidate_id": "cand-3", "patch": "", "split": "smoke", "parent_id": "main"},
+            )
+        )
+        while not eval_started.is_set():
+            await asyncio.sleep(0.01)
+
+        r_ok_same = asyncio.create_task(
+            client.post("/_admin/reset", params={"run_id": "run-5"}, headers=admin_headers, content=seed_bundle)
+        )
+        r_bad_same = asyncio.create_task(
+            client.post(
+                "/_admin/reset",
+                params={"run_id": "run-5"},
+                headers=admin_headers,
+                content=b"not-a-valid-git-bundle",
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert svc._rwlock._writers_waiting == 2
+
+        allow_eval_finish.set()
+        eval_resp_3, resp_ok_same = await asyncio.gather(eval_task_3, r_ok_same)
+        assert eval_resp_3.status_code == 200
+        assert resp_ok_same.status_code == 200 and resp_ok_same.json()["run_id"] == "run-5"
+        with pytest.raises(subprocess.CalledProcessError):
+            await r_bad_same
+        assert svc._world.run_id == "run-5"
+        assert svc._rwlock._writer_active is False
+        assert svc._rwlock._writers_waiting == 0
+        assert (await client.get("/healthz")).json()["run_id"] == "run-5"
+        assert (await client.get("/_admin/state", headers=admin_headers)).json()["run_id"] == "run-5"
+
+
+async def test_proxy_rejects_empty_200_upstream_responses_and_releases_reservation(tmp_path: Path) -> None:
+    svc = _StubWorldService(tmp_path, budget_cap_usd=1.0)
+    eval_tok = svc._world.mint_eval_token("eval-empty-200")
+    next_status = 200
+
+    class _EmptyResp:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+            self.content = b""
+            self.headers = {"content-type": "application/json"}
+            self.text = ""
+
+        def json(self) -> Any:
+            raise json.JSONDecodeError("Expecting value", "", 0)
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        async def request(self, *args: Any, **kwargs: Any):
+            return _EmptyResp(next_status)
+
+        async def post(self, *args: Any, **kwargs: Any):
+            return _EmptyResp(next_status)
+
+    asgi = modal_app.build_world_asgi(svc, http_client_factory=_FakeClient)
+    headers = {"Authorization": f"Bearer {eval_tok}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        r_or = await client.post(
+            "/proxy/v1/chat/completions",
+            headers=headers,
+            json={"model": "google/gemini-2.5-flash", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_or.status_code == 502
+        assert r_or.json()["error"]["code"] == "invalid_upstream_response"
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+        assert svc._world.budget_summary()["spent_usd"] == 0.0
+
+        r_jev = await client.post(
+            "/proxy/typesafe/v1/systemone",
+            headers=headers,
+            json={"model": "jev-latest", "state": "hello", "questions": {}},
+        )
+        assert r_jev.status_code == 502
+        assert r_jev.json()["error"]["code"] == "invalid_upstream_response"
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+        assert svc._world.budget_summary()["spent_usd"] == 0.0
+
+        # 204 No Content on OpenRouter proxy passes through cleanly.
+        next_status = 204
+        r_204 = await client.post(
+            "/proxy/v1/chat/completions",
+            headers=headers,
+            json={"model": "google/gemini-2.5-flash", "messages": []},
+        )
+        assert r_204.status_code == 204
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+
+
+def test_world_service_persist_and_restore_with_readonly_git_pack_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world_cls = modal_app.WorldService._get_user_cls()
+    svc = world_cls.__new__(world_cls)
+    svc.vol_root = tmp_path / "vol_world"
+    svc.local_root = tmp_path / "local_world"
+    svc._run_id = "run-pack"
+    svc._sync_lock = threading.RLock()
+
+    monkeypatch.setattr(modal_app, "state_vol", SimpleNamespace(commit=lambda: None, reload=lambda: None))
+
+    run_local = svc.local_root / "runs" / "run-pack"
+    pack_dir = run_local / "pipeline.git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    pack_file = pack_dir / "pack-test.pack"
+    idx_file = pack_dir / "pack-test.idx"
+    pack_file.write_bytes(b"PACKv1")
+    idx_file.write_bytes(b"IDXV1")
+    os.chmod(pack_file, 0o444)
+    os.chmod(idx_file, 0o444)
+
+    # Persisting twice must overwrite read-only pack files in vol_root without PermissionError.
+    svc._persist_to_vol()
+    os.chmod(pack_file, 0o644)
+    pack_file.write_bytes(b"PACKv2")
+    os.chmod(pack_file, 0o444)
+    svc._persist_to_vol()
+
+    vol_pack = svc.vol_root / "runs" / "run-pack" / "pipeline.git" / "objects" / "pack" / "pack-test.pack"
+    assert vol_pack.read_bytes() == b"PACKv2"
+
+    # Restoring over existing local_root containing read-only pack files must also succeed cleanly.
+    svc._restore_local()
+    assert pack_file.read_bytes() == b"PACKv2"
+
+    # Clear read-only attributes so tmp_path cleanup succeeds cleanly on all platforms.
+    for p in (svc.local_root, svc.vol_root):
+        for child in p.rglob("*"):
+            if child.is_file():
+                os.chmod(child, 0o700)
