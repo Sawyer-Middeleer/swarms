@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -151,3 +152,67 @@ async def test_msgboard_reset_waits_for_inflight_request_before_closing_board(tm
     assert old_board.closed is True
     assert committed == ["run-2"]
     assert svc.events == ["enter:run-1", "exit:run-1", "snapshot:run-1", "enter:run-2"]
+
+
+async def test_failed_msgboard_reset_preserves_active_board_for_new_and_same_run_id(tmp_path: Path) -> None:
+    poll_started = asyncio.Event()
+    allow_poll_finish = asyncio.Event()
+    allow_poll_finish.set()
+    svc = _StubMsgboardService(tmp_path, poll_started, allow_poll_finish)
+
+    svc._inner_lifespan = svc._inner.router.lifespan_context(svc._inner)
+    await svc._inner_lifespan.__aenter__()
+
+    fail_on_run: dict[str, int] = {"broken-run": 1, "run-1": 0}
+
+    def guarded_ensure_board(local_dir: Path, operator_token: str) -> None:
+        run_name = local_dir.name
+        if fail_on_run.get(run_name, 0) > 0:
+            fail_on_run[run_name] -= 1
+            raise RuntimeError(f"simulated ensure_board failure for {run_name}")
+        svc._ensure_board(local_dir, operator_token)
+
+    asgi = msgboard_app.build_msgboard_asgi(
+        svc,
+        ensure_board_fn=guarded_ensure_board,
+        board_cls=svc._make_board,
+        create_app_fn=svc._create_app,
+        commit_fn=lambda: None,
+    )
+
+    old_board = svc._board
+    assert old_board is not None
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        # 1. Failure resetting to a different run_id must leave old board & lifespan untouched.
+        with pytest.raises(RuntimeError, match="simulated ensure_board failure for broken-run"):
+            await client.post(
+                "/_admin/reset",
+                headers={"Authorization": f"Bearer {svc.operator_token}"},
+                json={"run_id": "broken-run", "wipe": True},
+            )
+
+        assert svc._run_id == "run-1"
+        assert svc._board is old_board
+        assert old_board.closed is False
+        assert "exit:run-1" not in svc.events
+        assert not (svc.vol_root / "active_run.txt").exists()
+
+        act1 = await client.get("/v1/activity")
+        assert act1.status_code == 200
+        assert act1.json() == {"ok": True, "board": "run-1"}
+
+        # 2. Failure resetting the SAME run_id must roll back and re-open run-1 cleanly (never 500 board closed).
+        fail_on_run["run-1"] = 1
+        with pytest.raises(RuntimeError, match="simulated ensure_board failure for run-1"):
+            await client.post(
+                "/_admin/reset",
+                headers={"Authorization": f"Bearer {svc.operator_token}"},
+                json={"run_id": "run-1", "wipe": True},
+            )
+
+        assert svc._run_id == "run-1"
+        assert svc._board is not None and svc._board.closed is False
+        act2 = await client.get("/v1/activity")
+        assert act2.status_code == 200
+        assert act2.json() == {"ok": True, "board": "run-1"}

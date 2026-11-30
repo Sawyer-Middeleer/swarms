@@ -39,12 +39,24 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 TYPESAFE_SYSTEMONE_URL = "https://api.typesafe.ai/v1/systemone"
 JEV_INPUT_USD_PER_TOKEN = 0.042 / 1_000_000.0  # $0.042 per 1M input tokens, $0 output
 OPENROUTER_MIN_RESERVE_USD = 0.01
-JEV_MIN_RESERVE_USD = 0.002
+JEV_MIN_RESERVE_USD = 0.005
 DOCLING_MIN_RESERVE_USD = 0.005
 INFER_MIN_RESERVE_USD = 0.002
 
 _ARTIFACT_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove directory tree, clearing read-only attributes (e.g. git pack idx files on Windows)."""
+    if not path.exists():
+        return
+
+    def _onexc(func: Any, p: str, _exc: BaseException) -> None:
+        os.chmod(p, 0o700)
+        func(p)
+
+    shutil.rmtree(path, onexc=_onexc)
 
 
 def validate_artifact_name(name: Any) -> str:
@@ -72,6 +84,18 @@ def validate_doc_rel_path(rel: Any, data_root: Path = Path("/vol/data")) -> str:
     return posix_path.as_posix()
 
 
+def validate_pages(pages: Any) -> list[int] | None:
+    """Validate optional 1-indexed page list for Docling parsing."""
+    if pages is None:
+        return None
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("pages must be a non-empty list of positive integers or null")
+    for p in pages:
+        if not isinstance(p, int) or isinstance(p, bool) or p < 1:
+            raise ValueError("each page in pages must be an integer >= 1")
+    return list(pages)
+
+
 def estimate_openrouter_reservation(
     pricing_map: dict[str, tuple[float, float, float]],
     model_name: str,
@@ -83,14 +107,54 @@ def estimate_openrouter_reservation(
 
     rates = pricing_map.get(model_name) or pricing_map.get((model_name or "").lower()) or fallback_openrouter_rates(model_name)
     in_rate, out_rate, _ = rates
-    est_prompt_tokens = max(256, len(raw_body) // 3)
-    est_completion_tokens = 1024
+    est_prompt_tokens = max(256, len(raw_body) // 2)
+    est_completion_tokens = 4096
     if isinstance(req_json, dict):
-        raw_max = req_json.get("max_completion_tokens") or req_json.get("max_tokens")
-        if isinstance(raw_max, int) and raw_max > 0:
-            est_completion_tokens = min(raw_max, 16384)
+        raw_max = req_json.get("max_completion_tokens")
+        if not (isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0):
+            raw_max = req_json.get("max_tokens")
+        if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
+            est_completion_tokens = min(raw_max, 131072)
     est = est_prompt_tokens * in_rate + est_completion_tokens * out_rate
     return max(OPENROUTER_MIN_RESERVE_USD, est)
+
+
+def _extract_openrouter_usage(up: Any) -> tuple[dict[str, Any] | None, bool]:
+    """Extract usage dict from JSON or SSE OpenRouter response; returns `(usage_dict, parsed_ok)`."""
+    try:
+        payload = up.json()
+        if isinstance(payload, dict):
+            usage = payload.get("usage")
+            return (usage if isinstance(usage, dict) else {}), True
+    except Exception:
+        pass
+
+    content_type = str((getattr(up, "headers", None) or {}).get("content-type", "")).lower()
+    raw_text = getattr(up, "text", None)
+    if raw_text is None:
+        raw_bytes = getattr(up, "content", b"") or b""
+        raw_text = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, bytes) else str(raw_bytes)
+    if "text/event-stream" in content_type or "data:" in raw_text:
+        found_usage: dict[str, Any] | None = None
+        saw_data_json = False
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(data_str)
+            except Exception:
+                continue
+            if isinstance(chunk, dict):
+                saw_data_json = True
+                if isinstance(chunk.get("usage"), dict):
+                    found_usage = chunk["usage"]
+        if saw_data_json:
+            return (found_usage or {}), True
+    return None, False
 
 
 class AsyncRWLock:
@@ -413,6 +477,7 @@ def eval_doc_worker(
 def parse_pdf_docling_gpu(doc_rel_path: str, pages: list[int] | None = None) -> dict[str, Any]:
     """Parse a CUAD PDF (or specific 1-indexed pages) on L4 GPU via Docling."""
     clean_rel = validate_doc_rel_path(doc_rel_path, Path("/vol/data"))
+    clean_pages = validate_pages(pages)
 
     import fitz
     from docling.document_converter import DocumentConverter
@@ -425,8 +490,8 @@ def parse_pdf_docling_gpu(doc_rel_path: str, pages: list[int] | None = None) -> 
         src_doc = fitz.open(str(src_path))
         total_pages = len(src_doc)
         parsed_pages: list[int]
-        if pages:
-            keep = sorted({p for p in pages if 1 <= int(p) <= total_pages})
+        if clean_pages:
+            keep = sorted({p for p in clean_pages if 1 <= p <= total_pages})
             if not keep:
                 src_doc.close()
                 return {"markdown": "", "page_count": total_pages, "parsed_pages": [], "elapsed_s": 0.0}
@@ -909,21 +974,43 @@ def build_world_asgi(
 
             def _do_reset() -> str:
                 service._persist_to_vol()
-                service._run_id = run_id
-                service._budget_cap_usd = budget_cap
-                service._mode = mode
-                service._min_delta_f1 = min_delta_f1
-                service._msgboard_cfg = msgboard_cfg
-                service._write_active_meta(run_id, budget_cap, msgboard_cfg, mode, min_delta_f1)
-                for p in (service.local_root / "runs" / run_id, service.vol_root / "runs" / run_id):
-                    if p.exists():
-                        shutil.rmtree(p)
-                service._world = service._make_world(run_id, budget_cap, mode, min_delta_f1)
-                _capture_public_url(request, service._world)
-                head_sha = service._world.seed_from_bundle_bytes(bundle_bytes)
-                service._inner = service._build_world_asgi(service._world)
-                service._persist_to_vol()
-                return head_sha
+                local_dir = service.local_root / "runs" / run_id
+                vol_dir = service.vol_root / "runs" / run_id
+                with tempfile.TemporaryDirectory(prefix="cuad-reset-backup-") as backup_tmp:
+                    backup_local = Path(backup_tmp) / "local_run"
+                    had_local = local_dir.exists()
+                    if had_local:
+                        shutil.copytree(
+                            local_dir,
+                            backup_local,
+                            dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("world.db", "world.db-wal", "world.db-shm"),
+                        )
+                        if (local_dir / "world.db").exists():
+                            _sqlite_backup(local_dir / "world.db", backup_local / "world.db")
+                    try:
+                        _rmtree_force(local_dir)
+                        new_world = service._make_world(run_id, budget_cap, mode, min_delta_f1)
+                        _capture_public_url(request, new_world)
+                        head_sha = new_world.seed_from_bundle_bytes(bundle_bytes)
+                        new_inner = service._build_world_asgi(new_world)
+                    except Exception:
+                        _rmtree_force(local_dir)
+                        if had_local and backup_local.exists():
+                            shutil.copytree(backup_local, local_dir, dirs_exist_ok=True)
+                        raise
+
+                    _rmtree_force(vol_dir)
+                    service._write_active_meta(run_id, budget_cap, msgboard_cfg, mode, min_delta_f1)
+                    service._run_id = run_id
+                    service._budget_cap_usd = budget_cap
+                    service._mode = mode
+                    service._min_delta_f1 = min_delta_f1
+                    service._msgboard_cfg = msgboard_cfg
+                    service._world = new_world
+                    service._inner = new_inner
+                    service._persist_to_vol()
+                    return head_sha
 
             async with rwlock.writer():
                 head_sha = await asyncio.to_thread(_do_reset)
@@ -977,7 +1064,7 @@ def build_world_asgi(
                         model_name = str(req_json.get("model") or "jev-latest")
                 except Exception:
                     pass
-                est_tokens = max(1000, len(raw_body) // 3)
+                est_tokens = max(1000, len(raw_body) // 2)
                 est_jev_cost = max(JEV_MIN_RESERVE_USD, est_tokens * JEV_INPUT_USD_PER_TOKEN)
                 try:
                     res_id = world.reserve_budget(est_jev_cost)
@@ -1005,12 +1092,27 @@ def build_world_asgi(
                     latency_ms = (time.monotonic() - t0) * 1000.0
                     in_toks = 0
                     out_toks = 0
+                    parsed_ok = False
                     try:
-                        usage = (up.json() or {}).get("usage") or {}
-                        in_toks = int(usage.get("input_tokens") or 0)
-                        out_toks = int(usage.get("output_tokens") or 0)
+                        payload = up.json()
+                        if isinstance(payload, dict):
+                            parsed_ok = True
+                            usage = payload.get("usage") or {}
+                            in_toks = int(usage.get("input_tokens") or 0)
+                            out_toks = int(usage.get("output_tokens") or 0)
                     except Exception:
                         pass
+                    if not parsed_ok and up.status_code < 400 and getattr(up, "content", b""):
+                        await JSONResponse(
+                            {
+                                "error": {
+                                    "code": "invalid_upstream_response",
+                                    "message": "Upstream returned non-JSON response",
+                                }
+                            },
+                            status_code=502,
+                        )(scope, receive, send)
+                        return
                     jev_cost = in_toks * JEV_INPUT_USD_PER_TOKEN
                     if jev_cost > 0 or in_toks > 0:
                         world.settle_spend(
@@ -1061,15 +1163,33 @@ def build_world_asgi(
                 raw_body = await request.body()
                 model_name = ""
                 req_json: Any = {}
-                try:
-                    req_json = json.loads(raw_body) if raw_body else {}
-                    if isinstance(req_json, dict):
-                        model_name = str(req_json.get("model", ""))
-                        if upstream_sub == "chat/completions":
-                            req_json.setdefault("usage", {"include": True})
-                            raw_body = json.dumps(req_json).encode("utf-8")
-                except Exception:
-                    pass
+                if raw_body:
+                    try:
+                        req_json = json.loads(raw_body)
+                    except Exception:
+                        if method == "POST":
+                            await JSONResponse(
+                                {"error": {"code": "invalid_json", "message": "request body must be valid JSON"}},
+                                status_code=400,
+                            )(scope, receive, send)
+                            return
+                        req_json = {}
+                if isinstance(req_json, dict):
+                    if req_json.get("stream"):
+                        await JSONResponse(
+                            {
+                                "error": {
+                                    "code": "streaming_unsupported",
+                                    "message": "Streaming is not supported by the metered proxy",
+                                }
+                            },
+                            status_code=400,
+                        )(scope, receive, send)
+                        return
+                    model_name = str(req_json.get("model", ""))
+                    if upstream_sub == "chat/completions":
+                        req_json.setdefault("usage", {"include": True})
+                        raw_body = json.dumps(req_json).encode("utf-8")
 
                 est_cost = estimate_openrouter_reservation(service._model_pricing, model_name, req_json, raw_body)
                 try:
@@ -1101,28 +1221,39 @@ def build_world_asgi(
                     cached_tokens = 0
                     cost_usd = 0.0
                     cold_cost_usd = 0.0
-                    try:
-                        payload = up.json()
-                        usage = payload.get("usage") or {}
-                        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-                        completion_tokens = int(usage.get("completion_tokens") or 0)
-                        pt_details = usage.get("prompt_tokens_details") or {}
-                        cached_tokens = int(pt_details.get("cached_tokens") or 0)
-                        doc_call_idx = world.next_doc_call_index(eval_id, doc_id)
-                        cold_cost_usd = compute_cold_openrouter_cost(
-                            service._model_pricing,
-                            model_name,
-                            prompt_tokens,
-                            completion_tokens,
-                            cached_tokens=cached_tokens,
-                            doc_call_index=doc_call_idx,
-                        )
-                        if usage.get("cost") is not None:
-                            cost_usd = float(usage["cost"])
-                        elif prompt_tokens or completion_tokens:
-                            cost_usd = cold_cost_usd
-                    except Exception:
-                        pass
+                    usage, parsed_ok = _extract_openrouter_usage(up)
+                    if not parsed_ok and up.status_code < 400 and getattr(up, "content", b""):
+                        await JSONResponse(
+                            {
+                                "error": {
+                                    "code": "invalid_upstream_response",
+                                    "message": "Upstream returned non-JSON response",
+                                }
+                            },
+                            status_code=502,
+                        )(scope, receive, send)
+                        return
+                    if usage:
+                        try:
+                            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                            completion_tokens = int(usage.get("completion_tokens") or 0)
+                            pt_details = usage.get("prompt_tokens_details") or {}
+                            cached_tokens = int(pt_details.get("cached_tokens") or 0)
+                            doc_call_idx = world.next_doc_call_index(eval_id, doc_id)
+                            cold_cost_usd = compute_cold_openrouter_cost(
+                                service._model_pricing,
+                                model_name,
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens=cached_tokens,
+                                doc_call_index=doc_call_idx,
+                            )
+                            if usage.get("cost") is not None:
+                                cost_usd = float(usage["cost"])
+                            elif prompt_tokens or completion_tokens:
+                                cost_usd = cold_cost_usd
+                        except Exception:
+                            pass
 
                     if cost_usd > 0 or cold_cost_usd > 0 or prompt_tokens > 0:
                         world.settle_spend(
@@ -1170,11 +1301,10 @@ def build_world_asgi(
                 except ValueError as exc:
                     await JSONResponse({"ok": False, "error": str(exc)}, status_code=400)(scope, receive, send)
                     return
-                pages = body.get("pages")
-                if pages is not None and not isinstance(pages, list):
-                    await JSONResponse({"ok": False, "error": "pages must be a list of page numbers or null"}, status_code=400)(
-                        scope, receive, send
-                    )
+                try:
+                    pages = validate_pages(body.get("pages"))
+                except ValueError as exc:
+                    await JSONResponse({"ok": False, "error": str(exc)}, status_code=400)(scope, receive, send)
                     return
                 est_docling = max(DOCLING_MIN_RESERVE_USD, 0.002 * len(pages)) if pages else DOCLING_MIN_RESERVE_USD
                 try:
@@ -1236,8 +1366,10 @@ def build_world_asgi(
                         scope, receive, send
                     )
                     return
+                payload_bytes = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+                est_infer = max(INFER_MIN_RESERVE_USD, INFER_MIN_RESERVE_USD + (payload_bytes // 100_000) * 0.001)
                 try:
-                    res_id = world.reserve_budget(INFER_MIN_RESERVE_USD)
+                    res_id = world.reserve_budget(est_infer)
                 except BudgetExceededError as exc:
                     await JSONResponse({"ok": False, "error": str(exc)}, status_code=402)(scope, receive, send)
                     return

@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pytest
 
 from scripts import prepare_cuad, run_baseline
 
@@ -149,18 +152,37 @@ def test_prepare_cuad_syncs_sample_train_to_all_task_dirs(tmp_path: Path) -> Non
         assert not (dst / "stale.txt").exists()
 
 
-def test_make_report_figures_is_portable_and_import_safe(tmp_path: Path, monkeypatch) -> None:
-    # Even when ROOT / "reports" / "figures" does not exist, importing must not create it or read runs/.
-    from scripts import make_report_figures
-
+def test_make_report_figures_is_portable_and_import_safe(monkeypatch) -> None:
+    # Importing make_report_figures must not create OUT or import matplotlib/numpy.
     expected_root = Path(__file__).resolve().parents[1]
-    assert make_report_figures.ROOT == expected_root
-    assert make_report_figures.OUT == expected_root / "reports" / "figures"
+    mkdir_calls: list[Path] = []
+    orig_mkdir = Path.mkdir
 
-    nonexistent_out = tmp_path / "missing" / "figures"
-    monkeypatch.setattr(make_report_figures, "OUT", nonexistent_out)
-    importlib.reload(make_report_figures)
-    assert not nonexistent_out.exists()
+    def spy_mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+        mkdir_calls.append(self)
+        return orig_mkdir(self, *args, **kwargs)
+
+    class _BlockPlotLibs:
+        def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
+            if fullname.split(".")[0] in ("matplotlib", "numpy"):
+                raise ImportError(f"blocked at import time: {fullname}")
+            return None
+
+    monkeypatch.setattr(Path, "mkdir", spy_mkdir)
+    monkeypatch.setattr(sys, "meta_path", [_BlockPlotLibs(), *sys.meta_path])
+    for mod_name in [
+        m
+        for m in list(sys.modules)
+        if m == "scripts.make_report_figures" or m in ("matplotlib", "numpy") or m.startswith(("matplotlib.", "numpy."))
+    ]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    mod = importlib.import_module("scripts.make_report_figures")
+    assert mod.ROOT == expected_root
+    assert mod.OUT == expected_root / "reports" / "figures"
+    assert mkdir_calls == []
+    assert "matplotlib" not in sys.modules
+    assert "numpy" not in sys.modules
 
 
 def test_run_baseline_does_not_post_redundant_admin_msgboard(tmp_path: Path, monkeypatch) -> None:
@@ -224,3 +246,67 @@ def test_run_baseline_does_not_post_redundant_admin_msgboard(tmp_path: Path, mon
     rc = run_baseline.main(["--run-id", "base-r1", "--mode", "no_llm_accuracy", "--bundle-out", str(bundle)])
     assert rc == 0
     assert not any(url.endswith("/_admin/msgboard") for _, url, _ in calls)
+
+
+def test_bootstrap_sh_replaces_preexisting_nongit_directories(tmp_path: Path) -> None:
+    bash_exe = None
+    if sys.platform == "win32":
+        git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+        if git_bash.is_file():
+            bash_exe = str(git_bash)
+    if bash_exe is None:
+        bash_exe = shutil.which("bash")
+    if bash_exe is None:
+        pytest.skip("bash executable not available")
+
+    swarms_root = Path(__file__).resolve().parents[2]
+    src_bootstrap = swarms_root / "scripts" / "bootstrap.sh"
+
+    repo_root = tmp_path / "swarms_copy"
+    (repo_root / "scripts").mkdir(parents=True)
+    (repo_root / "patches").mkdir(parents=True)
+    shutil.copy2(src_bootstrap, repo_root / "scripts" / "bootstrap.sh")
+    (repo_root / "patches" / "legion-modal-backend.patch").write_text("", encoding="utf-8")
+
+    # Pre-create non-git directories (must be cleanly replaced rather than nested by mv).
+    for name in ("legion", "msgboard"):
+        (repo_root / name).mkdir()
+        (repo_root / name / "stale.txt").write_text("leftover", encoding="utf-8")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    git_shim = fake_bin / "git"
+    git_shim.write_text(
+        "#!/usr/bin/env sh\n"
+        "set -eu\n"
+        "if [ \"$1\" = \"clone\" ]; then\n"
+        "  target=\"$3\"\n"
+        "  mkdir -p \"$target/.git\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    git_shim.chmod(0o755)
+
+    proc = subprocess.run(
+        [
+            bash_exe,
+            "-c",
+            (
+                'if command -v cygpath >/dev/null 2>&1; then p="$(cygpath -u "$1")"; else p="$1"; fi; '
+                'export PATH="$p:$PATH"; exec bash scripts/bootstrap.sh'
+            ),
+            "_",
+            str(fake_bin),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    for name in ("legion", "msgboard"):
+        assert (repo_root / name / ".git").is_dir()
+        assert not (repo_root / name / "stale.txt").exists()
+        assert not list((repo_root / name).glob(f".{name}.bootstrap.*"))

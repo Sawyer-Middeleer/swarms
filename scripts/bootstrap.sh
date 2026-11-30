@@ -24,6 +24,10 @@ if [[ ! -d "${ROOT}/legion/.git" ]]; then
   git clone https://github.com/huggingface/legion.git "${LEGION_TMP}"
   git -C "${LEGION_TMP}" checkout -b feat/modal-backend "${LEGION_BASE_SHA}"
   git -C "${LEGION_TMP}" -c user.name="swarms-bootstrap" -c user.email="bootstrap@swarms.local" am "${ROOT}/patches/legion-modal-backend.patch"
+  if [[ -e "${ROOT}/legion" || -L "${ROOT}/legion" ]]; then
+    echo "Removing incomplete non-git legion/ directory before moving bootstrap checkout..."
+    rm -rf "${ROOT}/legion"
+  fi
   mv "${LEGION_TMP}" "${ROOT}/legion"
 else
   echo "legion/ already present; skipping clone."
@@ -33,6 +37,10 @@ if [[ ! -d "${ROOT}/msgboard/.git" ]]; then
   echo "Cloning huggingface/msgboard @ ${MSGBOARD_SHA}..."
   git clone https://github.com/huggingface/msgboard.git "${MSGBOARD_TMP}"
   git -C "${MSGBOARD_TMP}" checkout "${MSGBOARD_SHA}"
+  if [[ -e "${ROOT}/msgboard" || -L "${ROOT}/msgboard" ]]; then
+    echo "Removing incomplete non-git msgboard/ directory before moving bootstrap checkout..."
+    rm -rf "${ROOT}/msgboard"
+  fi
   mv "${MSGBOARD_TMP}" "${ROOT}/msgboard"
 else
   echo "msgboard/ already present; skipping clone."

@@ -447,3 +447,203 @@ async def test_reset_waits_for_inflight_eval_without_callback_deadlock(tmp_path:
             json={"doc_rel_path": "pdfs/smoke_0000.pdf"},
         )
         assert stale_cb.status_code == 401
+
+
+async def test_failed_reset_preserves_live_world_and_inner(tmp_path: Path) -> None:
+    svc = _StubWorldService(tmp_path)
+    seed_bundle = _make_seed_bundle(tmp_path)
+    orig_head = svc._world.seed_from_bundle_bytes(seed_bundle)
+    orig_world = svc._world
+    orig_inner = svc._inner
+
+    asgi = modal_app.build_world_asgi(svc)
+    admin_headers = {"X-World-Token": svc.admin_token}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        # 1. Failed reset to a different run_id must not mutate _world, _inner, or metadata.
+        with pytest.raises(subprocess.CalledProcessError):
+            await client.post(
+                "/_admin/reset",
+                params={"run_id": "broken-run", "budget_cap_usd": "9.0", "mode": "accuracy", "min_delta_f1": "0.02"},
+                headers={
+                    **admin_headers,
+                    "X-Msgboard-Url": "https://msgboard.test",
+                    "X-Msgboard-Bot-Token": "bot-tok",
+                    "X-Msgboard-Channel-Id": "7",
+                },
+                content=b"not-a-valid-git-bundle",
+            )
+
+        assert svc._world is orig_world
+        assert svc._inner is orig_inner
+        assert svc._run_id == "run-initial"
+        assert svc._budget_cap_usd == 5.0
+        assert svc._mode == "pareto"
+        assert svc._min_delta_f1 == 0.0
+        assert svc._msgboard_cfg == {}
+        assert not (svc.local_root / "runs" / "broken-run").exists()
+
+        health = await client.get("/healthz")
+        state = await client.get("/_admin/state", headers=admin_headers)
+        assert health.status_code == 200 and health.json()["run_id"] == "run-initial"
+        assert state.status_code == 200 and state.json()["run_id"] == "run-initial"
+
+        # 2. Failed reset targeting the SAME run_id must restore local run directory & keep serving cleanly.
+        with pytest.raises(subprocess.CalledProcessError):
+            await client.post(
+                "/_admin/reset",
+                params={"run_id": "run-initial", "budget_cap_usd": "12.0"},
+                headers=admin_headers,
+                content=b"still-invalid-bundle",
+            )
+
+        assert svc._world is orig_world
+        assert svc._inner is orig_inner
+        assert svc._world._head_sha("refs/heads/main") == orig_head
+        health2 = await client.get("/healthz")
+        state2 = await client.get("/_admin/state", headers=admin_headers)
+        assert health2.status_code == 200 and health2.json()["run_id"] == "run-initial"
+        assert state2.status_code == 200 and state2.json()["run_id"] == "run-initial"
+
+
+async def test_openrouter_proxy_rejects_streaming_handles_non_json_and_bool_max_tokens(tmp_path: Path) -> None:
+    pricing = {"anthropic/claude-opus-4": (3.0 / 1_000_000.0, 15.0 / 1_000_000.0, 0.75 / 1_000_000.0)}
+    raw = b'{"model": "anthropic/claude-opus-4", "messages": [{"role": "user", "content": "hi"}]}'
+    est_default = modal_app.estimate_openrouter_reservation(pricing, "anthropic/claude-opus-4", {}, raw)
+    est_bool_true = modal_app.estimate_openrouter_reservation(
+        pricing, "anthropic/claude-opus-4", {"max_tokens": True}, raw
+    )
+    est_bool_comp = modal_app.estimate_openrouter_reservation(
+        pricing, "anthropic/claude-opus-4", {"max_completion_tokens": True, "max_tokens": 8192}, raw
+    )
+    est_one_tok = modal_app.estimate_openrouter_reservation(
+        pricing, "anthropic/claude-opus-4", {"max_tokens": 1}, raw
+    )
+    assert est_bool_true == pytest.approx(est_default)
+    assert est_bool_true > est_one_tok
+    assert est_bool_comp > est_default
+
+    svc = _StubWorldService(tmp_path, budget_cap_usd=1.0)
+    eval_tok = svc._world.mint_eval_token("eval-stream")
+    upstream_calls = 0
+    next_mode = "html_200"
+
+    class _FakeRawResp:
+        def __init__(self, status_code: int, content: bytes, headers: dict[str, str]) -> None:
+            self.status_code = status_code
+            self.content = content
+            self.headers = headers
+            self.text = content.decode("utf-8", errors="replace")
+
+        def json(self) -> Any:
+            return json.loads(self.text)
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        async def request(self, *args: Any, **kwargs: Any):
+            nonlocal upstream_calls
+            upstream_calls += 1
+            if next_mode == "html_200":
+                return _FakeRawResp(200, b"<html>oops</html>", {"content-type": "text/html"})
+            if next_mode == "html_500":
+                return _FakeRawResp(500, b"<html>upstream error</html>", {"content-type": "text/html"})
+            sse_body = (
+                b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+                b'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":50,"cost":0.02}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            return _FakeRawResp(200, sse_body, {"content-type": "text/event-stream"})
+
+    asgi = modal_app.build_world_asgi(svc, http_client_factory=_FakeClient)
+    headers = {"Authorization": f"Bearer {eval_tok}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        # 1. stream: true must be rejected with 400 before calling upstream or spending budget.
+        r_stream = await client.post(
+            "/proxy/v1/chat/completions",
+            headers=headers,
+            json={"model": "google/gemini-2.5-flash", "stream": True, "messages": []},
+        )
+        assert r_stream.status_code == 400
+        assert upstream_calls == 0
+        assert svc._world.budget_summary()["spent_usd"] == 0.0
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+
+        # 2. Non-JSON 200 upstream response returns 502 and releases reservation.
+        next_mode = "html_200"
+        r_html_200 = await client.post(
+            "/proxy/v1/chat/completions",
+            headers=headers,
+            json={"model": "google/gemini-2.5-flash", "messages": []},
+        )
+        assert r_html_200.status_code == 502
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+        assert svc._world.budget_summary()["spent_usd"] == 0.0
+
+        # 3. Non-JSON 500 upstream response passes through 500 safely and releases reservation.
+        next_mode = "html_500"
+        r_html_500 = await client.post(
+            "/proxy/v1/chat/completions",
+            headers=headers,
+            json={"model": "google/gemini-2.5-flash", "messages": []},
+        )
+        assert r_html_500.status_code == 500
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+        assert svc._world.budget_summary()["spent_usd"] == 0.0
+
+        # 4. Unexpected SSE 200 upstream response still meters usage rather than $0.00.
+        next_mode = "sse_200"
+        r_sse = await client.post(
+            "/proxy/v1/chat/completions",
+            headers=headers,
+            json={"model": "google/gemini-2.5-flash", "messages": []},
+        )
+        assert r_sse.status_code == 200
+        assert svc._world.budget_summary()["spent_usd"] == pytest.approx(0.02)
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+
+
+async def test_gpu_docling_rejects_invalid_pages_elements(tmp_path: Path) -> None:
+    svc = _StubWorldService(tmp_path)
+    eval_tok = svc._world.mint_eval_token("eval-pages")
+    called = 0
+
+    async def fake_docling(rel: str, pages: Any) -> dict[str, Any]:
+        nonlocal called
+        called += 1
+        return {"markdown": "ok", "page_count": 3, "parsed_pages": pages or [1, 2, 3], "elapsed_s": 0.5}
+
+    asgi = modal_app.build_world_asgi(svc, docling_fn=fake_docling)
+    headers = {"Authorization": f"Bearer {eval_tok}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        for bad_pages in (["bad"], [None], ["1"], [True], [False], [0], [-1], [1.5], [], "1", 1):
+            r = await client.post(
+                "/_gpu/docling",
+                headers=headers,
+                json={"doc_rel_path": "pdfs/dev_0000.pdf", "pages": bad_pages},
+            )
+            assert r.status_code == 400, f"expected 400 for pages={bad_pages!r}, got {r.status_code}"
+        assert called == 0
+        assert svc._world.budget_summary()["reserved_usd"] == 0.0
+
+        r_ok = await client.post(
+            "/_gpu/docling",
+            headers=headers,
+            json={"doc_rel_path": "pdfs/dev_0000.pdf", "pages": [1, 2]},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["parsed_pages"] == [1, 2]
+        assert called == 1
+
+    for bad_direct in (["bad"], [None], ["1"], [True], [0], []):
+        with pytest.raises(ValueError):
+            modal_app.parse_pdf_docling_gpu.local("pdfs/dev_0000.pdf", pages=bad_direct)  # type: ignore[arg-type]

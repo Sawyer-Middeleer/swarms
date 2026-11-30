@@ -6,6 +6,7 @@ import base64
 import hmac
 import io
 import json
+import os
 import secrets
 import shutil
 import sqlite3
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,6 +74,17 @@ class DocEvalOutcome:
     predictions: dict[str, list[str]]
     elapsed_s: float
     error: str = ""
+
+
+def _rmtree_force(path: Path) -> None:
+    if not path.exists():
+        return
+
+    def _onexc(func: Any, p: str, _exc: BaseException) -> None:
+        os.chmod(p, 0o700)
+        func(p)
+
+    shutil.rmtree(path, onexc=_onexc)
 
 
 def _percentile(values: list[float], q: float) -> float:
@@ -166,10 +179,15 @@ class CuadOptWorld(World):
         if clean:
             self._public_base_url = clean
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -434,33 +452,43 @@ class CuadOptWorld(World):
     # ------------------------------------------------------------------ Git Helpers
     def seed_from_bundle_bytes(self, bundle_bytes: bytes) -> str:
         with self._lock:
-            if self.bare_repo.exists():
-                shutil.rmtree(self.bare_repo)
             with tempfile.TemporaryDirectory(prefix="cuad-seed-") as tmpdir:
                 tmp_bundle = Path(tmpdir) / "seed.bundle"
                 tmp_bundle.write_bytes(bundle_bytes)
+                staged_repo = Path(tmpdir) / "pipeline.git"
                 subprocess.run(
-                    ["git", "clone", "--bare", str(tmp_bundle), str(self.bare_repo)],
+                    ["git", "clone", "--bare", str(tmp_bundle), str(staged_repo)],
                     check=True,
                     capture_output=True,
                 )
-            check = subprocess.run(
-                ["git", "-C", str(self.bare_repo), "show-ref", "--verify", "refs/heads/main"],
-                capture_output=True,
-                text=True,
-            )
-            if check.returncode == 0:
+                check = subprocess.run(
+                    ["git", "-C", str(staged_repo), "show-ref", "--verify", "refs/heads/main"],
+                    capture_output=True,
+                    text=True,
+                )
+                if check.returncode == 0:
+                    subprocess.run(
+                        ["git", "-C", str(staged_repo), "symbolic-ref", "HEAD", "refs/heads/main"],
+                        check=True,
+                        capture_output=True,
+                    )
+                rev = subprocess.run(
+                    ["git", "-C", str(staged_repo), "rev-parse", "refs/heads/main"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if rev.returncode != 0:
+                    raise ToolError("Unknown git ref 'refs/heads/main'")
+                head = rev.stdout.strip()
                 subprocess.run(
-                    ["git", "-C", str(self.bare_repo), "symbolic-ref", "HEAD", "refs/heads/main"],
+                    ["git", "-C", str(staged_repo), "update-ref", "refs/candidates/baseline", head],
                     check=True,
                     capture_output=True,
                 )
-            head = self._head_sha("refs/heads/main")
-            subprocess.run(
-                ["git", "-C", str(self.bare_repo), "update-ref", "refs/candidates/baseline", head],
-                check=True,
-                capture_output=True,
-            )
+                _rmtree_force(self.bare_repo)
+                shutil.copytree(staged_repo, self.bare_repo)
+                _rmtree_force(staged_repo)
             self._log_event("seed", {"run_id": self.run_id, "head_sha": head})
             return head
 
