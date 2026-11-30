@@ -17,7 +17,7 @@ Local workspace for running Modal-backed multi-agent swarms with `legion` and `m
 
 ## Prerequisites
 
-- Modal CLI authenticated against your target profile (for example `sawyer-63696`).
+- Modal CLI authenticated against your target workspace/profile.
 - `uv` installed locally.
 - An inference API key exported in your shell or project `.env.local` (default starter uses `OPENROUTER_API_KEY`).
 
@@ -25,15 +25,16 @@ Local workspace for running Modal-backed multi-agent swarms with `legion` and `m
 
 1. **Deploy shared Msgboard (once, when Modal is clear):**
    ```bash
-   cd /Users/sawmid/swarms/infra
-   uv run python setup_msgboard.py --profile sawyer-63696
+   cd infra
+   uv run python setup_msgboard.py
    ```
+   (Pass `--profile <modal-profile>` if you use a non-default Modal profile.)
    This creates the `swarm-msgboard-secrets` Modal secret, deploys the scale-to-zero `swarm-msgboard` app, and saves the live URL and operator token to `infra/.env.msgboard`.
 
 2. **Copy the starter template:**
    ```bash
-   cp -r /Users/sawmid/swarms/starter /Users/sawmid/swarms/<project>
-   cd /Users/sawmid/swarms/<project>
+   cp -r starter <project>
+   cd <project>
    ```
 
 3. **Define the project's environment and contract:**
@@ -60,12 +61,12 @@ Local workspace for running Modal-backed multi-agent swarms with `legion` and `m
 Stop project-specific Modal apps first, then delete any project-scoped volumes and secrets (inspect with `modal app list`, `modal volume list`, and `modal secret list`):
 
 ```bash
-MODAL=(uv run --project /Users/sawmid/swarms/legion modal)
-"${MODAL[@]}" app stop <project>-sandboxes --yes --profile sawyer-63696
+MODAL=(uv run --project ./legion modal)
+"${MODAL[@]}" app stop <project>-sandboxes --yes
 # If the project also deployed its own services/volumes/secrets:
-"${MODAL[@]}" app stop <project>-services --yes --profile sawyer-63696
-"${MODAL[@]}" volume delete <project>-state --yes --profile sawyer-63696
-"${MODAL[@]}" secret delete <project>-secrets --yes --profile sawyer-63696
+"${MODAL[@]}" app stop <project>-services --yes
+"${MODAL[@]}" volume delete <project>-state --yes
+"${MODAL[@]}" secret delete <project>-secrets --yes
 ```
 
 To clear the shared Msgboard as well, stop `swarm-msgboard`, delete `swarm-msgboard-state` and `swarm-msgboard-secrets`, and remove `infra/.env.msgboard`.

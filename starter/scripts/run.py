@@ -123,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if env.get("MSGBOARD_URL") and env.get("MSGBOARD_OPERATOR_TOKEN") and not args.skip_board_reset:
         print(f"[{run_id}] Resetting Modal msgboard...")
-        with httpx.Client(timeout=120.0) as client:
+        with httpx.Client(timeout=120.0, follow_redirects=True) as client:
             resp = client.post(
                 f"{env['MSGBOARD_URL'].rstrip('/')}/_admin/reset",
                 headers={"Authorization": f"Bearer {env['MSGBOARD_OPERATOR_TOKEN']}"},

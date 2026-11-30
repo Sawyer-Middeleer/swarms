@@ -1,8 +1,8 @@
 """Bootstrap or redeploy the shared `swarm-msgboard` Modal service.
 
 Usage:
-    cd /Users/sawmid/swarms/infra
-    uv run python setup_msgboard.py [--profile sawyer-63696]
+    cd infra
+    uv run python setup_msgboard.py [--profile <modal-profile>]
 """
 
 from __future__ import annotations

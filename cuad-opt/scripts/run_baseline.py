@@ -204,17 +204,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         r.raise_for_status()
         print("  Seeded:", r.json())
-        if bot_headers:
-            mb_r = client.post(
-                f"{world_url}/_admin/msgboard",
-                headers=admin_headers,
-                json={
-                    "url": bot_headers["X-Msgboard-Url"],
-                    "bot_token": bot_headers["X-Msgboard-Bot-Token"],
-                    "channel_id": int(bot_headers["X-Msgboard-Channel-Id"]),
-                },
-            )
-            mb_r.raise_for_status()
 
         if args.mode in ("accuracy", "no_llm_accuracy"):
             anchors: list[tuple[str, str, str]] = [("baseline-v0", "", "v0 baseline (BM25 + regex)")]
@@ -254,8 +243,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"\nBaseline saved to {run_dir / 'baseline.json'}")
     print(f"Remaining World budget: ${saved[-1]['budget']['remaining_usd']:.4f} / ${args.world_budget:.2f}")
-    print(f"To launch the 3-agent swarm on top of this baseline:")
-    print(f"  uv run python scripts/run.py --reuse-run {run_id} --agents 3 --loop-until 30m")
+    print("To launch the 5-agent swarm on top of this baseline:")
+    print(f"  uv run python scripts/run.py --reuse-run {run_id} --agents 5 --loop-until 30m")
     return 0
 
 

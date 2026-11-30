@@ -1,7 +1,7 @@
 """Download/parse CUAD v1 PDFs + labels into frozen train/smoke/dev/test splits.
 
 Usage:
-    uv run python scripts/prepare_cuad.py [--upload-modal --profile sawyer-63696]
+    uv run python scripts/prepare_cuad.py [--upload-modal [--profile <modal-profile>]]
 """
 
 from __future__ import annotations
@@ -22,9 +22,30 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RAW_CACHE = PROJECT_ROOT / ".cache" / "cuad_raw"
 DATA_OUT = PROJECT_ROOT / "data"
-SAMPLE_TRAIN_OUT = PROJECT_ROOT / "task" / "agent" / "environment" / "sample_train"
+TASK_ROOT = PROJECT_ROOT / "task"
+SAMPLE_TRAIN_OUT = DATA_OUT / "sample_train"
 CLAUSES_CONFIG = PROJECT_ROOT / "config" / "clauses.yaml"
 VOL_NAME = "cuad-opt-state"
+
+
+def sync_sample_train(src_dir: Path, task_root: Path = TASK_ROOT) -> list[Path]:
+    """Copy `sample_train/` into every Harbor task directory that has an `environment/Dockerfile`."""
+    synced: list[Path] = []
+    if not task_root.is_dir():
+        return synced
+    for task_dir in sorted(task_root.iterdir()):
+        env_dir = task_dir / "environment"
+        if not task_dir.is_dir() or not (env_dir / "Dockerfile").is_file():
+            continue
+        dst = env_dir / "sample_train"
+        if dst.resolve() == src_dir.resolve():
+            synced.append(dst)
+            continue
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src_dir, dst)
+        synced.append(dst)
+    return synced
 
 
 def _ensure_downloaded() -> Path:
@@ -187,7 +208,6 @@ def main(argv: list[str] | None = None) -> int:
     test_recs = ordered[: args.test_count]
     dev_recs = ordered[args.test_count : args.test_count + args.dev_count]
     train_recs = ordered[args.test_count + args.dev_count :]
-    smoke_recs = dev_recs[: args.smoke_count]
 
     if DATA_OUT.exists():
         shutil.rmtree(DATA_OUT)
@@ -240,9 +260,11 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
     (SAMPLE_TRAIN_OUT / "manifest.json").write_text(json.dumps(sample_manifest, indent=2), encoding="utf-8")
+    synced_task_dirs = sync_sample_train(SAMPLE_TRAIN_OUT, TASK_ROOT)
 
     # Summary stats per clause across dev & train
     print(f"\nSplit sizes: train={len(train_m)}, smoke={len(smoke_m)}, dev={len(dev_m)}, test={len(test_m)}")
+    print(f"Synced sample_train ({len(sample_manifest)} PDFs) -> {[str(p.relative_to(PROJECT_ROOT)) for p in synced_task_dirs]}")
     print("Clause positive counts (train / dev / test):")
     for c in clause_names:
         tr_pos = sum(1 for r in train_m if r["gold"][c])

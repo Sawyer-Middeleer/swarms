@@ -1,6 +1,6 @@
 """Pre-extract PyMuPDF text + page slices + gold labels for all 402 CUAD `train` PDFs.
 
-Writes `/Users/sawmid/swarms/cuad-opt/data/train_texts.jsonl` and optionally uploads it
+Writes `data/train_texts.jsonl` (relative to `cuad-opt/`) and optionally uploads it
 to Modal Volume `cuad-opt-state:/data/train_texts.jsonl` so GPU/CPU training jobs load
 all 402 contracts in <1 second.
 """

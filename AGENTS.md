@@ -12,12 +12,28 @@ Read [README.md](README.md) for workspace layout, Modal hosting, and how to laun
 
 ## Running checks & tests
 
-Bootstrap `legion/` once on a fresh checkout if it is not present, then run `cuad-opt` tests:
+Bootstrap `legion/` once on a fresh checkout if it is not present, then sync `cuad-opt` dev dependencies and run `ruff check` and `pytest`:
 
 ```bash
 ./scripts/bootstrap.sh
 cd cuad-opt
-PYTHONPATH=".:../legion/src" uv run pytest -v
+uv sync --frozen --extra dev
+uv run --frozen --extra dev ruff check ..
+PYTHONPATH=".:../legion/src" uv run --frozen --extra dev pytest -v
+```
+
+Windows PowerShell equivalents (run from repo root using Git Bash for bootstrap):
+
+```powershell
+# If Windows reports "dubious ownership" on the repo directory:
+git config --global --add safe.directory C:/Users/sawmi/swarms
+
+bash ./scripts/bootstrap.sh
+cd cuad-opt
+uv sync --frozen --extra dev
+uv run --frozen --extra dev ruff check ..
+$env:PYTHONPATH = ".;..\legion\src"
+uv run --frozen --extra dev pytest -v
 ```
 
 ## Rules

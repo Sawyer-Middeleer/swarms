@@ -1,6 +1,6 @@
 """Shared Modal App (`swarm-msgboard`): single-writer Msgboard ASGI host.
 
-Deploy from `/Users/sawmid/swarms/infra` (or via `setup_msgboard.py`):
+Deploy from `infra/` (or via `setup_msgboard.py`):
     uv run modal deploy msgboard_app.py
 
 Required Modal Secret (`swarm-msgboard-secrets`):
@@ -9,13 +9,16 @@ Required Modal Secret (`swarm-msgboard-secrets`):
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +62,154 @@ def _sqlite_backup(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
+class AsyncRWLock:
+    """Write-preferring async reader/writer lock lazily bound to the running event loop."""
+
+    def __init__(self) -> None:
+        self._readers = 0
+        self._writer_active = False
+        self._writers_waiting = 0
+        self._cond: asyncio.Condition | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _ensure_cond(self) -> asyncio.Condition:
+        loop = asyncio.get_running_loop()
+        if self._cond is None or self._loop is not loop:
+            self._cond = asyncio.Condition()
+            self._loop = loop
+        return self._cond
+
+    @asynccontextmanager
+    async def reader(self):
+        cond = self._ensure_cond()
+        async with cond:
+            while self._writer_active or self._writers_waiting > 0:
+                await cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            async with cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    cond.notify_all()
+
+    @asynccontextmanager
+    async def writer(self):
+        cond = self._ensure_cond()
+        async with cond:
+            self._writers_waiting += 1
+            try:
+                while self._writer_active or self._readers > 0:
+                    await cond.wait()
+                self._writer_active = True
+            finally:
+                self._writers_waiting -= 1
+                if self._writers_waiting == 0 and not self._writer_active:
+                    cond.notify_all()
+        try:
+            yield
+        finally:
+            async with cond:
+                self._writer_active = False
+                cond.notify_all()
+
+
+def build_msgboard_asgi(
+    service: Any,
+    *,
+    ensure_board_fn: Any = None,
+    board_cls: Any = None,
+    create_app_fn: Any = None,
+    commit_fn: Any = None,
+):
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+
+    if ensure_board_fn is None or board_cls is None or create_app_fn is None:
+        from msgboard.server import Board, create_app
+        from msgboard.space.app import ensure_board
+
+        ensure_board_fn = ensure_board_fn or ensure_board
+        board_cls = board_cls or Board
+        create_app_fn = create_app_fn or create_app
+    if commit_fn is None:
+        commit_fn = state_vol.commit
+
+    rwlock = getattr(service, "_rwlock", None)
+    if rwlock is None:
+        rwlock = AsyncRWLock()
+        service._rwlock = rwlock
+
+    async def asgi(scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    async with rwlock.writer():
+                        service._inner_lifespan = service._inner.router.lifespan_context(service._inner)
+                        await service._inner_lifespan.__aenter__()
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg["type"] == "lifespan.shutdown":
+                    async with rwlock.writer():
+                        if service._inner_lifespan is not None:
+                            await service._inner_lifespan.__aexit__(None, None, None)
+                            service._inner_lifespan = None
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        if scope["type"] == "http" and scope.get("path") == "/_admin/reset" and scope.get("method") == "POST":
+            request = Request(scope, receive)
+            token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            if not hmac.compare_digest(token, service.operator_token):
+                await JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)(scope, receive, send)
+                return
+            raw = await request.body()
+            try:
+                body = json.loads(raw) if raw else {}
+            except Exception:
+                await JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)(scope, receive, send)
+                return
+            if not isinstance(body, dict):
+                await JSONResponse({"ok": False, "error": "request body must be a JSON object"}, status_code=400)(
+                    scope, receive, send
+                )
+                return
+            new_run = str(body.get("run_id") or f"run-{int(time.time())}").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", new_run) or new_run in (".", ".."):
+                await JSONResponse({"ok": False, "error": "invalid run_id"}, status_code=400)(scope, receive, send)
+                return
+            wipe = bool(body.get("wipe", True))
+
+            def _do_reset() -> None:
+                with service._lock:
+                    service._snapshot()
+                    if service._board is not None:
+                        service._board.close()
+                        service._board = None
+                    service._run_id = new_run
+                    (service.vol_root / "active_run.txt").write_text(new_run, encoding="utf-8")
+                    vol_dir = service.vol_root / new_run
+                    if wipe and vol_dir.exists():
+                        shutil.rmtree(vol_dir)
+                    service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
+                    commit_fn()
+
+            async with rwlock.writer():
+                if service._inner_lifespan is not None:
+                    await service._inner_lifespan.__aexit__(None, None, None)
+                    service._inner_lifespan = None
+                await asyncio.to_thread(_do_reset)
+                service._inner_lifespan = service._inner.router.lifespan_context(service._inner)
+                await service._inner_lifespan.__aenter__()
+            await JSONResponse({"ok": True, "run_id": new_run})(scope, receive, send)
+            return
+        async with rwlock.reader():
+            inner = service._inner
+            await inner(scope, receive, send)
+
+    return asgi
+
+
 @app.cls(
     image=msgboard_image,
     cpu=1.0,
@@ -83,6 +234,7 @@ class MsgboardService:
 
         self._stop = threading.Event()
         self._lock = threading.RLock()
+        self._rwlock = AsyncRWLock()
         self._board: Board | None = None
         self._inner: Any = None
         self._inner_lifespan: Any = None
@@ -143,55 +295,4 @@ class MsgboardService:
 
     @modal.asgi_app()
     def web(self):
-        from msgboard.server import Board, create_app
-        from msgboard.space.app import ensure_board
-        from starlette.requests import Request
-        from starlette.responses import JSONResponse
-
-        service = self
-
-        async def asgi(scope, receive, send):
-            if scope["type"] == "lifespan":
-                while True:
-                    msg = await receive()
-                    if msg["type"] == "lifespan.startup":
-                        service._inner_lifespan = service._inner.router.lifespan_context(service._inner)
-                        await service._inner_lifespan.__aenter__()
-                        await send({"type": "lifespan.startup.complete"})
-                    elif msg["type"] == "lifespan.shutdown":
-                        if service._inner_lifespan is not None:
-                            await service._inner_lifespan.__aexit__(None, None, None)
-                            service._inner_lifespan = None
-                        await send({"type": "lifespan.shutdown.complete"})
-                        return
-            if scope["type"] == "http" and scope.get("path") == "/_admin/reset" and scope.get("method") == "POST":
-                request = Request(scope, receive)
-                token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-                if not hmac.compare_digest(token, service.operator_token):
-                    await JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)(scope, receive, send)
-                    return
-                raw = await request.body()
-                body = json.loads(raw) if raw else {}
-                new_run = str(body.get("run_id") or f"run-{int(time.time())}").strip()
-                wipe = bool(body.get("wipe", True))
-                if service._inner_lifespan is not None:
-                    await service._inner_lifespan.__aexit__(None, None, None)
-                    service._inner_lifespan = None
-                with service._lock:
-                    service._snapshot()
-                    if service._board is not None:
-                        service._board.close()
-                    service._run_id = new_run
-                    (service.vol_root / "active_run.txt").write_text(new_run, encoding="utf-8")
-                    vol_dir = service.vol_root / new_run
-                    if wipe and vol_dir.exists():
-                        shutil.rmtree(vol_dir)
-                    service._restore_and_open(ensure_board, Board, create_app)
-                    state_vol.commit()
-                service._inner_lifespan = service._inner.router.lifespan_context(service._inner)
-                await service._inner_lifespan.__aenter__()
-                await JSONResponse({"ok": True, "run_id": new_run})(scope, receive, send)
-                return
-            await service._inner(scope, receive, send)
-
-        return asgi
+        return build_msgboard_asgi(self)

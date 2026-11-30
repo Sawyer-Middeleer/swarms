@@ -6,7 +6,6 @@ import base64
 import hmac
 import io
 import json
-import os
 import secrets
 import shutil
 import sqlite3
@@ -26,6 +25,7 @@ from legion.world import Agent, ToolError, World, tool
 from services.scorer import DocEvalInput, compute_pareto_frontier, score_predictions
 
 L4_USD_PER_SECOND = 0.80 / 3600.0  # Modal L4 GPU list rate (~$0.80/hr)
+GPU_TRAIN_RESERVE_USD = 0.02  # ~90s L4 reservation per concurrent training job
 
 
 def fallback_openrouter_rates(model: str) -> tuple[float, float, float]:
@@ -156,6 +156,8 @@ class CuadOptWorld(World):
 
         self._lock = threading.RLock()
         self._active_eval_tokens: dict[str, str] = {}  # token -> eval_id
+        self._reserved_usd: dict[str, float] = {}  # reservation_id -> estimated USD
+        self._inflight_artifacts: set[str] = set()
         self._public_base_url = ""
         self._init_db()
 
@@ -245,6 +247,11 @@ class CuadOptWorld(World):
             self._on_persist()
 
     # ------------------------------------------------------------------ Budget Ledger
+    def _total_spent_locked(self) -> float:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(SUM(cost_usd), 0.0) AS total_usd FROM spend_ledger").fetchone()
+        return float(row["total_usd"])
+
     def budget_summary(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -260,11 +267,13 @@ class CuadOptWorld(World):
                 FROM spend_ledger
                 """
             ).fetchone()
+            reserved = sum(self._reserved_usd.values())
         spent = float(row["total_usd"])
         return {
             "budget_cap_usd": round(self.budget_cap_usd, 6),
             "spent_usd": round(spent, 6),
-            "remaining_usd": round(max(0.0, self.budget_cap_usd - spent), 6),
+            "reserved_usd": round(reserved, 6),
+            "remaining_usd": round(max(0.0, self.budget_cap_usd - spent - reserved), 6),
             "openrouter_usd": round(float(row["openrouter_usd"]), 6),
             "jev_usd": round(float(row["jev_usd"]), 6),
             "gpu_usd": round(float(row["gpu_usd"]), 6),
@@ -274,11 +283,79 @@ class CuadOptWorld(World):
         }
 
     def check_budget(self, reserve_usd: float = 0.0) -> None:
-        summary = self.budget_summary()
-        if summary["spent_usd"] + reserve_usd >= self.budget_cap_usd:
-            raise BudgetExceededError(
-                f"World budget exhausted (${summary['spent_usd']:.4f} / ${self.budget_cap_usd:.2f})"
-            )
+        est = max(0.0, float(reserve_usd))
+        with self._lock:
+            spent = self._total_spent_locked()
+            reserved = sum(self._reserved_usd.values())
+            if spent + reserved >= self.budget_cap_usd or (est > 0.0 and spent + reserved + est > self.budget_cap_usd):
+                raise BudgetExceededError(
+                    f"World budget exhausted (${spent:.4f} spent, ${reserved:.4f} reserved / ${self.budget_cap_usd:.2f})"
+                )
+
+    def reserve_budget(self, estimate_usd: float = 0.0) -> str:
+        """Atomically verify remaining budget (`spent + reserved`) and hold `estimate_usd`."""
+        est = max(0.0, float(estimate_usd))
+        with self._lock:
+            spent = self._total_spent_locked()
+            reserved = sum(self._reserved_usd.values())
+            if spent + reserved >= self.budget_cap_usd or (est > 0.0 and spent + reserved + est > self.budget_cap_usd):
+                raise BudgetExceededError(
+                    f"World budget exhausted (${spent:.4f} spent, ${reserved:.4f} reserved / ${self.budget_cap_usd:.2f})"
+                )
+            reservation_id = f"res_{secrets.token_hex(12)}"
+            self._reserved_usd[reservation_id] = est
+            return reservation_id
+
+    def release_budget(self, reservation_id: str | None) -> None:
+        if not reservation_id:
+            return
+        with self._lock:
+            self._reserved_usd.pop(reservation_id, None)
+
+    def settle_spend(
+        self,
+        reservation_id: str | None,
+        *,
+        eval_id: str,
+        doc_id: str = "",
+        kind: str,
+        model: str = "",
+        cost_usd: float,
+        cold_cost_usd: float | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached_tokens: int = 0,
+        gpu_seconds: float = 0.0,
+        latency_ms: float = 0.0,
+    ) -> dict[str, Any]:
+        """Atomically release `reservation_id` and record actual spend in `spend_ledger`."""
+        cold = float(cost_usd) if cold_cost_usd is None else float(cold_cost_usd)
+        with self._lock:
+            if reservation_id:
+                self._reserved_usd.pop(reservation_id, None)
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO spend_ledger
+                    (ts, eval_id, doc_id, kind, model, cost_usd, cold_cost_usd, prompt_tokens, completion_tokens, cached_tokens, gpu_seconds, latency_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        datetime.now(UTC).isoformat(),
+                        eval_id,
+                        doc_id,
+                        kind,
+                        model,
+                        float(cost_usd),
+                        cold,
+                        int(prompt_tokens),
+                        int(completion_tokens),
+                        int(cached_tokens),
+                        float(gpu_seconds),
+                        float(latency_ms),
+                    ),
+                )
+            return self.budget_summary()
 
     def next_doc_call_index(self, eval_id: str, doc_id: str) -> int:
         """Return 1-indexed call sequence number for `(eval_id, doc_id)` openrouter calls."""
@@ -306,30 +383,20 @@ class CuadOptWorld(World):
         gpu_seconds: float = 0.0,
         latency_ms: float = 0.0,
     ) -> dict[str, Any]:
-        cold = float(cost_usd) if cold_cost_usd is None else float(cold_cost_usd)
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO spend_ledger
-                (ts, eval_id, doc_id, kind, model, cost_usd, cold_cost_usd, prompt_tokens, completion_tokens, cached_tokens, gpu_seconds, latency_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    datetime.now(UTC).isoformat(),
-                    eval_id,
-                    doc_id,
-                    kind,
-                    model,
-                    float(cost_usd),
-                    cold,
-                    int(prompt_tokens),
-                    int(completion_tokens),
-                    int(cached_tokens),
-                    float(gpu_seconds),
-                    float(latency_ms),
-                ),
-            )
-        return self.budget_summary()
+        return self.settle_spend(
+            None,
+            eval_id=eval_id,
+            doc_id=doc_id,
+            kind=kind,
+            model=model,
+            cost_usd=cost_usd,
+            cold_cost_usd=cold_cost_usd,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            gpu_seconds=gpu_seconds,
+            latency_ms=latency_ms,
+        )
 
     def eval_spend(self, eval_id: str) -> float:
         with self._lock, self._connect() as conn:
@@ -369,11 +436,11 @@ class CuadOptWorld(World):
         with self._lock:
             if self.bare_repo.exists():
                 shutil.rmtree(self.bare_repo)
-            with tempfile.NamedTemporaryFile(suffix=".bundle", delete=True) as tmp:
-                tmp.write(bundle_bytes)
-                tmp.flush()
+            with tempfile.TemporaryDirectory(prefix="cuad-seed-") as tmpdir:
+                tmp_bundle = Path(tmpdir) / "seed.bundle"
+                tmp_bundle.write_bytes(bundle_bytes)
                 subprocess.run(
-                    ["git", "clone", "--bare", tmp.name, str(self.bare_repo)],
+                    ["git", "clone", "--bare", str(tmp_bundle), str(self.bare_repo)],
                     check=True,
                     capture_output=True,
                 )
@@ -832,39 +899,49 @@ class CuadOptWorld(World):
         if self._train_runner is None:
             raise ToolError("Training runner is not configured on this world")
 
+        with self._lock:
+            with self._connect() as conn:
+                existing = conn.execute(
+                    "SELECT agent FROM artifacts WHERE artifact_name = ?",
+                    (clean_name,),
+                ).fetchone()
+            if existing is not None:
+                raise ToolError(
+                    f"Artifact {clean_name!r} already exists (trained by {existing['agent']}). "
+                    "Artifacts are immutable so existing candidates never break; choose a new versioned name (e.g. '<name>-v2')."
+                )
+            if clean_name in self._inflight_artifacts:
+                raise ToolError(f"Artifact {clean_name!r} is already being trained concurrently.")
+            try:
+                res_id = self.reserve_budget(GPU_TRAIN_RESERVE_USD if use_gpu else 0.0)
+            except BudgetExceededError as exc:
+                raise ToolError(str(exc), code="budget_exceeded") from exc
+            self._inflight_artifacts.add(clean_name)
+
         try:
-            self.check_budget()
-        except BudgetExceededError as exc:
-            raise ToolError(str(exc), code="budget_exceeded") from exc
-
-        with self._lock, self._connect() as conn:
-            existing = conn.execute(
-                "SELECT agent FROM artifacts WHERE artifact_name = ?",
-                (clean_name,),
-            ).fetchone()
-        if existing is not None:
-            raise ToolError(
-                f"Artifact {clean_name!r} already exists (trained by {existing['agent']}). "
-                "Artifacts are immutable so existing candidates never break; choose a new versioned name (e.g. '<name>-v2')."
+            res = self._train_runner(
+                run_id=self.run_id,
+                artifact_name=clean_name,
+                train_script=train_script,
+                predict_script=predict_script,
+                use_gpu=bool(use_gpu),
             )
-
-        res = self._train_runner(
-            run_id=self.run_id,
-            artifact_name=clean_name,
-            train_script=train_script,
-            predict_script=predict_script,
-            use_gpu=bool(use_gpu),
-        )
-        elapsed_s = float(res.get("elapsed_s", 0.0))
-        cost_usd = elapsed_s * L4_USD_PER_SECOND if use_gpu else 0.0
-        self.record_spend(
-            eval_id=f"train:{clean_name}",
-            kind="gpu_train" if use_gpu else "cpu_train",
-            model="modal-l4" if use_gpu else "modal-cpu",
-            cost_usd=cost_usd,
-            gpu_seconds=elapsed_s if use_gpu else 0.0,
-            latency_ms=elapsed_s * 1000.0,
-        )
+            elapsed_s = float(res.get("elapsed_s", 0.0))
+            cost_usd = elapsed_s * L4_USD_PER_SECOND if use_gpu else 0.0
+            self.settle_spend(
+                res_id,
+                eval_id=f"train:{clean_name}",
+                kind="gpu_train" if use_gpu else "cpu_train",
+                model="modal-l4" if use_gpu else "modal-cpu",
+                cost_usd=cost_usd,
+                gpu_seconds=elapsed_s if use_gpu else 0.0,
+                latency_ms=elapsed_s * 1000.0,
+            )
+            res_id = None
+        finally:
+            self.release_budget(res_id)
+            with self._lock:
+                self._inflight_artifacts.discard(clean_name)
         if int(res.get("exit_code", 1)) != 0:
             self._persist()
             raise ToolError(
