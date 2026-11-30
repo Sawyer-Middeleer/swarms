@@ -6,7 +6,7 @@
 
 Usage:
     export OPENROUTER_API_KEY="sk-or-..."
-    uv run python scripts/setup_modal.py --profile sawyer-63696
+    uv run python scripts/setup_modal.py [--profile <modal-profile>]
 """
 
 from __future__ import annotations

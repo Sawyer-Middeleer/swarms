@@ -2,8 +2,8 @@
 
 Usage:
     uv run python scripts/run.py --dry-run
-    uv run python scripts/run.py --reuse-run <run_id> --agents 3 --loop-until 30m
-    uv run python scripts/run.py --agents 3 --loop-until 30m --world-budget 5.0 --agent-budget 3.0
+    uv run python scripts/run.py --reuse-run <run_id> --agents 5 --loop-until 30m
+    uv run python scripts/run.py --agents 5 --loop-until 30m --world-budget 5.0 --agent-budget 3.0
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ SWARMS_ROOT = PROJECT_ROOT.parent
 LEGION_ROOT = SWARMS_ROOT / "legion"
 LOCAL_ENV = PROJECT_ROOT / ".env.local"
 MSGBOARD_ENV = SWARMS_ROOT / "infra" / ".env.msgboard"
-TASK_BUNDLE = PROJECT_ROOT / "task" / "agent" / "environment" / "pipeline.bundle"
 
 
 def _load_env() -> dict[str, str]:
@@ -84,7 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     run_id = args.reuse_run.strip() or args.run_id.strip() or f"cuad-n{args.agents}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
     task_bundle_path = PROJECT_ROOT / args.task_dir / "environment" / "pipeline.bundle"
 
-    from run_baseline import ensure_pipeline_bundle
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from scripts.run_baseline import ensure_pipeline_bundle
 
     ensure_pipeline_bundle(task_bundle_path, ref=args.pipeline_ref)
 
@@ -155,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{env['CUAD_WORLD_URL'].rstrip('/')}/_admin/reset",
                 params={"run_id": run_id, "budget_cap_usd": str(args.world_budget)},
                 headers={"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]},
-                content=TASK_BUNDLE.read_bytes(),
+                content=task_bundle_path.read_bytes(),
             )
             wr.raise_for_status()
     else:
@@ -183,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[{run_id}] Legion exited with code {proc.returncode} after {elapsed:.1f}s")
 
     print(f"[{run_id}] Exporting World leaderboard, spend ledger, and pipeline bundle...")
-    with httpx.Client(timeout=180.0) as client:
+    with httpx.Client(timeout=180.0, follow_redirects=True) as client:
         exp = client.get(
             f"{env['CUAD_WORLD_URL'].rstrip('/')}/_admin/export",
             headers={"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]},

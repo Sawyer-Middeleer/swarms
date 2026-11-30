@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from legion.world import Agent, ToolError
-
-from services.world import BudgetExceededError, CuadOptWorld, DocEvalOutcome, compute_cold_openrouter_cost
+from services.world import (
+    GPU_TRAIN_RESERVE_USD,
+    BudgetExceededError,
+    CuadOptWorld,
+    DocEvalOutcome,
+    compute_cold_openrouter_cost,
+)
 
 
 def _make_seed_bundle(tmp_path: Path) -> bytes:
@@ -317,3 +323,94 @@ def test_min_delta_f1_promotion_and_immutable_artifacts(tmp_path: Path) -> None:
             world.run_training_job(agent=Agent(name="b"), artifact_name="clf-v1", train_script="print(2)", use_gpu=False)
     finally:
         world_mod.score_predictions = orig_score
+
+
+def test_atomic_budget_reservation_and_threaded_training_cap(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    _make_fake_data(data_root)
+    clauses = [{"name": "Governing Law", "description": "Governing law"}]
+
+    world = CuadOptWorld(
+        work_root=tmp_path / "work",
+        data_root=data_root,
+        artifacts_root=tmp_path / "artifacts",
+        run_id="budget-race-test",
+        clauses=clauses,
+        budget_cap_usd=0.50,
+    )
+
+    # Reserve -> settle -> release invariants under concurrent threads.
+    def _try_reserve(_i: int) -> str | None:
+        try:
+            return world.reserve_budget(0.15)
+        except BudgetExceededError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        tokens = list(pool.map(_try_reserve, range(20)))
+
+    acquired = [t for t in tokens if t is not None]
+    assert len(acquired) == 3  # 3 * 0.15 = 0.45 <= 0.50, 4th (0.60) rejected
+    summary = world.budget_summary()
+    assert summary["reserved_usd"] == pytest.approx(0.45)
+    assert summary["remaining_usd"] == pytest.approx(0.05)
+
+    # Settling replaces reservation atomically with actual spend; releasing frees reservation.
+    world.settle_spend(acquired[0], eval_id="e1", kind="openrouter", model="mini", cost_usd=0.05)
+    world.release_budget(acquired[1])
+    world.release_budget(acquired[2])
+    after = world.budget_summary()
+    assert after["spent_usd"] == pytest.approx(0.05)
+    assert after["reserved_usd"] == pytest.approx(0.0)
+    assert after["remaining_usd"] == pytest.approx(0.45)
+
+    # Multi-threaded run_training_job(use_gpu=True) respects reservation cap without overshooting.
+    import threading
+
+    barrier = threading.Barrier(4)
+    in_flight = 0
+    max_in_flight = 0
+    count_lock = threading.Lock()
+
+    def slow_train(*, run_id, artifact_name, train_script, predict_script, use_gpu):
+        nonlocal in_flight, max_in_flight
+        with count_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            barrier.wait(timeout=2.0)
+        except threading.BrokenBarrierError:
+            pass
+        with count_lock:
+            in_flight -= 1
+        return {"exit_code": 0, "elapsed_s": 90.0, "stdout_tail": "ok", "files": ["model.pt"]}
+
+    world2 = CuadOptWorld(
+        work_root=tmp_path / "work2",
+        data_root=data_root,
+        artifacts_root=tmp_path / "artifacts2",
+        run_id="train-race-test",
+        clauses=clauses,
+        budget_cap_usd=GPU_TRAIN_RESERVE_USD * 2.5,  # allows at most 2 concurrent reservations
+        train_runner=slow_train,
+    )
+
+    def _run_train(idx: int) -> str:
+        try:
+            world2.run_training_job(
+                agent=Agent(name=f"a{idx}"),
+                artifact_name=f"art-{idx}",
+                train_script="print(1)",
+                use_gpu=True,
+            )
+            return "ok"
+        except ToolError as exc:
+            return exc.code or "err"
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(_run_train, range(6)))
+
+    assert max_in_flight <= 2
+    assert outcomes.count("budget_exceeded") >= 1
+    assert world2.budget_summary()["reserved_usd"] == pytest.approx(0.0)
+    assert world2.budget_summary()["spent_usd"] <= world2.budget_cap_usd + 1e-6

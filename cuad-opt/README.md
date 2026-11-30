@@ -4,7 +4,7 @@ Modal-backed Legion + Msgboard swarm that optimizes a commercial contract clause
 
 ## Architecture and boundaries
 
-- `pipeline/` — Seed git repo owned by swarm agents. Implements `cuad_pipeline.extract(pdf_path, clauses, ctx) -> dict[str, list[str]]` starting from a working PyMuPDF + single-pass LLM baseline.
+- `pipeline/` — Seed git repo owned by swarm agents. Implements `cuad_pipeline.extract(pdf_path, clauses, ctx) -> dict[str, list[str]]` starting from a zero-LLM PyMuPDF + BM25 + regex v0 baseline (`extract.py`, with `extract_llm_v1.py` as a v1 reference).
 - `services/scorer.py` — Deterministic CUAD evaluator: verbatim grounding check (rejects hallucinated spans), macro `presence_f1`, macro `span_f1` (token Jaccard >= 0.5), `combined_f1`, and Pareto frontier computation.
 - `services/world.py` & `services/modal_app.py` — Project-scoped Modal app (`cuad-opt-services`) hosting `CuadOptWorld`, the metered OpenRouter proxy (`/proxy/v1/*`), parallel doc eval workers (`eval_doc_worker`), page-scoped Modal L4 Docling parsing, and generic Modal L4/CPU training + inference jobs (`run_training_job`).
 - `config/clauses.yaml` — Canonical clause definitions (`core_15` default; `all_41` preset available).
@@ -18,20 +18,20 @@ Modal-backed Legion + Msgboard swarm that optimizes a commercial contract clause
 ## Quickstart
 
 ```bash
-cd /Users/sawmid/swarms/cuad-opt
+cd cuad-opt
 
 # 1. Prepare frozen CUAD PDF splits and upload to Modal Volume `cuad-opt-state`
-uv run python scripts/prepare_cuad.py --upload-modal --profile sawyer-63696
+uv run python scripts/prepare_cuad.py --upload-modal
 
 # 2. Deploy shared `swarm-msgboard` (if needed) + `cuad-opt-services`
 export OPENROUTER_API_KEY="sk-or-..."
-uv run python scripts/setup_modal.py --profile sawyer-63696
+uv run python scripts/setup_modal.py
 
 # 3. Run v0 baseline anchor on `dev` (40 PDFs) and inspect starting metrics
 uv run python scripts/run_baseline.py --world-budget 5.0
 
-# 4. Launch the 3-agent swarm on top of the baseline (30-min clock, $5 World cap)
-uv run python scripts/run.py --reuse-run <run_id> --agents 3 --loop-until 30m
+# 4. Launch the 5-agent swarm on top of the baseline (30-min clock, $5 World cap)
+uv run python scripts/run.py --reuse-run <run_id> --agents 5 --loop-until 30m
 
 # 5. Evaluate discovered dev Pareto winners on hidden `test` (60 PDFs)
 uv run python scripts/eval_test.py

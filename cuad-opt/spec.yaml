@@ -1,5 +1,5 @@
-# 3-agent peer swarm on Modal Sandboxes + shared Msgboard + cuad-opt World
-name: ${RUN_NAME:-cuad-opt-n3}
+# 5-agent peer swarm on Modal Sandboxes + shared Msgboard + cuad-opt World
+name: ${RUN_NAME:-cuad-opt-n5}
 compute: local
 harness: pi
 model: thinkingmachines/inkling-2-mini
