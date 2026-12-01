@@ -26,7 +26,7 @@ def load_manifest(path: Path) -> ScalingManifest:
 
 def save_manifest(path: Path, manifest: ScalingManifest) -> None:
     """Atomically write `scaling_manifest.json`."""
-    atomic_write_json(path, manifest.to_dict())
+    atomic_write_json(path, manifest.model_dump(mode="json"))
 
 
 def resolve_run_dir(manifest: ScalingManifest, entry: ManifestRunEntry, manifest_path: Path) -> Path:
@@ -69,17 +69,7 @@ def upsert_manifest_run(
         if not replaced:
             runs.append(entry)
         runs.sort(key=lambda r: (r.agents, r.seed, r.run_id))
-        updated = ScalingManifest(
-            schema_version=SCHEMA_VERSION,
-            sweep_id=manifest.sweep_id,
-            model=manifest.model,
-            mode=manifest.mode,
-            min_delta_f1=manifest.min_delta_f1,
-            target_budget_usd=manifest.target_budget_usd,
-            world_budget_usd=manifest.world_budget_usd,
-            runs_dir=manifest.runs_dir,
-            runs=tuple(runs),
-        )
+        updated = manifest.model_copy(update={"runs": tuple(runs)})
     else:
         cfg = dict(defaults or {})
         updated = ScalingManifest.from_dict(
@@ -92,7 +82,7 @@ def upsert_manifest_run(
                 "target_budget_usd": float(cfg.get("target_budget_usd", 2.0)),
                 "world_budget_usd": float(cfg.get("world_budget_usd", 15.0)),
                 "runs_dir": cfg.get("runs_dir", "runs"),
-                "runs": [entry.to_dict()],
+                "runs": [entry.model_dump(mode="json")],
             },
             label=str(path),
         )

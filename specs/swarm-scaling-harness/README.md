@@ -4,9 +4,9 @@
 
 You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawyer-Middeleer/swarms`.
 
-- **Status:** Slices 1–5 implemented (+ Modal cost tweaks: `1 CPU / 2 GiB` agent sandboxes and `30s` worker `scaledown_window`). Slice 6 (`--backend local`) remains optional.
+- **Status:** Slices 1–5 implemented (`1 CPU / 2 GiB` agent sandboxes in `task/*/task.toml`; zero changes to `cuad-opt/services/`). Slice 6 (`--backend local`) remains optional and stripped until implemented.
 - **Last updated:** 2026-12-01
-- **Exact next pickup point:** Redeploy `cuad-opt-services` (`uv run modal deploy services/modal_app.py`) and `swarm-msgboard` (`uv run python ../infra/setup_msgboard.py`) to pick up the `30s` scaledown window, then run the `N in {1, 4, 16}` sweep (or implement optional **[Slice 6 — Local Execution Backend](slices/06-local-execution-backend.md)** if local Docker execution is desired later).
+- **Exact next pickup point:** Run the `N in {1, 4, 16}` sweep using `scripts/run.py`, `scripts/eval_test.py`, and `scripts/analyze_scaling.py` (or implement optional **[Slice 6 — Local Execution Backend](slices/06-local-execution-backend.md)** if local Docker execution is desired later).
 - **Active constraints & warnings:**
   - **Hard cutover (no legacy shims).** The new timeline and scaling-analysis modules require the v1 sweep schema (`run_meta.json`, `legion_run.json`, `legion_events.jsonl`, `events.jsonl`, `export.json`, `pipeline.bundle`, `test_trajectory.json`) and fail fast with explicit errors on missing files or invalid schema versions.
   - **Pure stdlib core.** Everything under `cuad-opt/scaling/` except `scaling/figures.py` MUST import zero third-party plotting/numerical libraries (`numpy`, `matplotlib`). Optional plotting lives behind `[project.optional-dependencies] analysis = ["numpy>=1.26", "matplotlib>=3.9"]`.
@@ -15,12 +15,12 @@ You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawy
 
 ### Global TODO Checklist
 
-- [x] **Slice 1** (`slices/01-launch-archive-and-contracts.md`) — Added `[analysis]` extra in `pyproject.toml`, parameterized `spec-no-llm.yaml` & `spec-acc-n1.yaml` (`AGENT_MAX_TURNS:-50`, `TRIAL_HOURS:-16`, `BUDGET_USD:-2.0`), neutralized hardcoded 2h/\$5 text in `prompts/team-*.md`, added `scaling/{__init__,schemas,launch,manifest}.py`, updated `scripts/run.py` & `scripts/archive_run.py`, and applied Modal cost tweaks (`1 CPU / 2 GiB` sandboxes, `30s` worker scaledown).
+- [x] **Slice 1** (`slices/01-launch-archive-and-contracts.md`) — Added `[analysis]` extra in `pyproject.toml`, parameterized `spec-no-llm.yaml` & `spec-acc-n1.yaml` (`AGENT_MAX_TURNS:-50`, `TRIAL_HOURS:-16`, `BUDGET_USD:-2.0`), neutralized hardcoded 2h/\$5 text in `prompts/team-*.md`, added `scaling/{schemas,launch,manifest}.py`, extracted shared `scripts/_common.py`, updated `scripts/run.py` (`world-bot`, baseline eval, `--dry-run`, `--reuse-run`, `--task-dir` overrides) & `scripts/archive_run.py`, and set `1 CPU / 2 GiB` agent sandboxes in `task/*/task.toml`.
 - [x] **Slice 2** (`slices/02-hidden-test-trajectory.md`) — Added `scaling/test_eval.py` and updated `scripts/eval_test.py` for fast `/_admin/state` promoted-history scoring, idempotent resume, adaptive `bump_budget_usd`, and crash-safe incremental writes to `test_trajectory.json`.
 - [x] **Slice 3** (`slices/03-token-cost-timeline.md`) — Added `scaling/timeline.py` with exact `legion/controller/health.py` & `prices.py` token/cost parity (pinned by CI parity test), sub-turn `[turn_started, turn_ended]` proration, `spend_ledger` World spend excluding post-run `test-*` rows, and `current_main_test_f1(t)` incumbent trajectories.
 - [x] **Slice 4** (`slices/04-trajectory-diagnostics.md`) — Added `scaling/diagnostics.py` computing dual-channel cross-agent lineage (git ancestry + trained-artifact references) and causal-DAG + linear-`main` EvoTrace code-cycling rates from `export.json` + `pipeline.bundle`.
 - [x] **Slice 5** (`slices/05-ord-ladder-and-reporting.md`) — Added `scaling/ord_ladder.py` (anti-leakage dev-selected Independent Best-of-$k$, pure-stdlib 3×3 OLS Ord $\lambda$, paired stratified seed-cluster bootstrap 90% CIs, censored F1 milestones), `scaling/report.py`, `scaling/figures.py`, and `scripts/analyze_scaling.py`.
-- [ ] **Slice 6 (Optional)** (`slices/06-local-execution-backend.md`) — Optional `--backend local` execution (`local_backend/` + `scripts/local_stack.py` + `spec-*-local.yaml`). Deferred while running all-Modal `N in {1, 4, 16}` sweeps.
+- [ ] **Slice 6 (Optional)** (`slices/06-local-execution-backend.md`) — Optional `--backend local` execution (`local_backend/` + `scripts/local_stack.py` + `spec-*-local.yaml`). Deferred while running all-Modal `N in {1, 4, 16}` sweeps (`--backend` stripped until Slice 6 is built).
 
 > **Handoff instruction:** Before ending your pass, update the **Status**, **Last updated**, **Exact next pickup point**, and **Global TODO Checklist** above with the exact commit/PR state and any newly discovered edge cases.
 
@@ -28,7 +28,7 @@ You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawy
 
 ## Goal & Scope
 
-Update the `cuad-opt` experiment harness so Sawyer can execute and rigorously analyze a matched-compute **Toby Ord Swarm Scaling** + **Equal-Budget Ladder** sweep ($N \in \{1, 2, 4, 8\}$ agents × multi-seed, matched total agent budget e.g. \$4.00, `no_llm_accuracy` mode on `thinkingmachines/inkling-2-mini`, `min_delta_f1=0.005`) **without expanding experimental scope**.
+Update the `cuad-opt` experiment harness so Sawyer can execute and rigorously analyze a matched-compute **Toby Ord Swarm Scaling** + **Equal-Budget Ladder** sweep ($N \in \{1, 4, 16\}$ agents × multi-seed, matched total agent budget e.g. \$2.00, `no_llm_accuracy` mode on `thinkingmachines/inkling-2-mini`, `min_delta_f1=0.005`) **without expanding experimental scope**.
 
 ### Explicitly Out of Scope
 - Automated multi-run sweep orchestrator loops (Sawyer runs individual single-run `scripts/run.py` commands and tracks them in `scaling_manifest.json`).
@@ -60,9 +60,9 @@ cuad-opt/
 ├── prompts/
 │   ├── team-no-llm.md               # Neutralized budget/clock sentence (no hardcoded "2-hour clock and $5.00")
 │   └── team-acc-n1.md               # Neutralized budget/clock sentence + min_delta_f1 alignment
-├── scaling/                         # Pure-stdlib core library (ZERO Modal/httpx/numpy/matplotlib top-level imports)
-│   ├── __init__.py                  # Public exports
-│   ├── schemas.py                   # Layer 0: Frozen dataclasses, schema_version=1, strict loaders/validators
+├── scaling/                         # Pure-stdlib + Pydantic core library (ZERO Modal/httpx/numpy/matplotlib top-level imports)
+│   ├── __init__.py                  # Package marker
+│   ├── schemas.py                   # Layer 0: Frozen Pydantic v2 models, schema_version=1, strict loaders/validators
 │   ├── launch.py                    # Layer 1: LaunchPlan (N=1 vs N>=2), limit checks, safe .legion copy, RunMeta writer
 │   ├── manifest.py                  # Layer 1: scaling_manifest.json load, validation, atomic upsert
 │   ├── test_eval.py                 # Layer 1: Chronological promoted targets, idempotent diff, headroom bump policy
@@ -72,6 +72,7 @@ cuad-opt/
 │   ├── report.py                    # Layer 3: Sweep assembly -> scaling_report.json + scaling_report.md
 │   └── figures.py                   # Layer 3: Optional matplotlib/numpy PNG suite (lazy imports inside functions)
 ├── scripts/                         # Layer 4: Thin CLI & HTTP/subprocess adapters
+│   ├── _common.py                   # Shared load_env(), ensure_pipeline_bundle(), provision_world_bot()
 │   ├── run.py                       # Single-run launcher -> delegates to scaling.launch + optional scaling.manifest
 │   ├── archive_run.py               # Active-run-guarded archiver -> shares scaling.launch.archive_legion_bundle
 │   ├── eval_test.py                 # Idempotent hidden-test trajectory runner -> delegates to scaling.test_eval
@@ -99,8 +100,8 @@ cuad-opt/
 | Step curves, Independent Best-of-$k$, Ord OLS, bootstrap | `scaling/ord_ladder.py` | 100% pure stdlib; zero `numpy`/`matplotlib` imports. |
 | Sweep report JSON/Markdown rendering | `scaling/report.py` | Single source of truth for all reported tables & integrity audits. |
 | Matplotlib PNG chart generation | `scaling/figures.py` | Lazy imports inside functions; only imported when `--figures` is passed. |
-| Optional local World + Msgboard + Docker workers | `local_backend/` + `scripts/local_stack.py` | Zero edits to `services/`; reuses `build_world_asgi` & `build_msgboard_asgi` with GPU lock. |
-| Remote Modal World, proxy, eval & GPU workers | `services/` | **Untouched** by this spec (`--backend modal` remains default). |
+| Optional local World + Msgboard + Docker workers | `local_backend/` + `scripts/local_stack.py` | Deferred to Slice 6; zero edits to `services/`. |
+| Remote Modal World, proxy, eval & GPU workers | `services/` | **Untouched** by this spec. |
 
 ---
 
@@ -119,12 +120,12 @@ flowchart LR
 
 | Slice | Unlocks | Human-Runnable Checkpoint |
 |---|---|---|
-| **[01 — Launch, Archive & Contracts](slices/01-launch-archive-and-contracts.md)** | Matched-compute single runs + 6-file archived run bundle + manifest tracking | `uv run python scripts/run.py --agents 1 --dry-run` and `--agents 4 --dry-run` |
+| **[01 — Launch, Archive & Contracts](slices/01-launch-archive-and-contracts.md)** | Matched-compute single runs + 7-file archived run bundle + manifest tracking | `uv run python scripts/run.py --agents 1 --dry-run` and `--agents 4 --dry-run` |
 | **[02 — Hidden-Test Trajectory](slices/02-hidden-test-trajectory.md)** | Resumable chronological hidden-test scoring of `baseline-v0` + all `promoted=1` checkpoints | `uv run python scripts/eval_test.py --run-id <id>` (produces `test_trajectory.json`) — **real sweep can start here** |
 | **[03 — Token & Cost Timeline](slices/03-token-cost-timeline.md)** | Verified turn-level token/USD/World timeline + incumbent `current_main_test_f1(t)` | Parity pytest against `legion.controller.health` + CLI/API dump on first run |
 | **[04 — Trajectory Diagnostics](slices/04-trajectory-diagnostics.md)** | Dual-channel cross-agent lineage & causal-DAG/main EvoTrace code-cycling metrics | Synthetic multi-agent git-bundle test + offline run inspection |
 | **[05 — Ord $\lambda$ & Reporting](slices/05-ord-ladder-and-reporting.md)** | Full Equal-Budget Ladder, $\lambda_{\text{swarm}}$, $\lambda_{\text{indep}}$, $\Delta\lambda$ (90% CIs), milestones, MD/JSON + optional PNGs | `uv run python scripts/analyze_scaling.py --manifest <path> --out-dir <dir> [--figures]` |
-| **[06 — Local Execution Backend](slices/06-local-execution-backend.md)** | Optional `--backend local` (Docker sandboxes + local Msgboard + local CPU/RTX-GPU World, \$0 Modal) alongside `--backend modal` | `uv run python scripts/local_stack.py up` + `scripts/run.py --backend local --agents 1 --dry-run` |
+| **[06 — Local Execution Backend](slices/06-local-execution-backend.md)** | Optional `--backend local` (Docker sandboxes + local Msgboard + local CPU/RTX-GPU World, \$0 Modal) — deferred | `uv run python scripts/local_stack.py up` (after Slice 6 is implemented) |
 
 ---
 
@@ -146,9 +147,9 @@ Every completed run directory `runs/<run_id>/` MUST contain **all 7 files**:
 ## Code-Verified Risk Register (Addressed Explicitly by Slice)
 
 1. **Per-turn `agent_max_turns` token lag & budget overshoot (`legion/harbor/agent.py:242-260`, `worker/agents.py:604`):** Pi only downloads `pi.txt` and emits `usage`/`turn_ended` (and `localrun` only checks `limits.budget_usd`) at turn end, then seamlessly resumes `--continue` on `reason == "max_turns"`. **Fix:** Slice 1 sets default `AGENT_MAX_TURNS:-50` (instead of 250 or 1000) for tight budget stopping and 2–4 min turn checkpoints; Slice 3 linearly prorates active turns across `[turn_started, turn_ended]` so mid-turn evals never collapse to `T = 0`.
-2. **Modal 24h sandbox cap (`legion/harbor/spec.py:232-241`):** `trial_hours * 3600 + turn_timeout (1800s) + 600 < 86400` requires `trial_hours < 23.33`, and `run_timeout_seconds > parse_duration(loop.while.until)`. **Fix:** Slice 1 defaults `TRIAL_HOURS:-16`, `LOOP_UNTIL:-12h`, `RUN_TIMEOUT_S:-45000`, `BUDGET_USD:-4.0`, `world_budget_usd=15.0` and validates locally before touching Modal.
+2. **Modal 24h sandbox cap (`legion/harbor/spec.py:232-241`):** `trial_hours * 3600 + turn_timeout (1800s) + 600 < 86400` requires `trial_hours < 23.33`, and `run_timeout_seconds > parse_duration(loop.while.until)`. **Fix:** Slice 1 defaults `TRIAL_HOURS:-16`, `LOOP_UNTIL:-12h`, `RUN_TIMEOUT_S:-45000`, `BUDGET_USD:-2.0`, `world_budget_usd=15.0` and validates locally before touching Modal.
 3. **`.legion/` prefix collision (`scripts/run.py:48`):** `p.name.startswith(run_id)` collides `cuad-n1-s1` with `cuad-n1-s10-...`. **Fix:** Slice 1 uses strict timestamp regex `^{re.escape(run_id)}-\d{8}-\d{6}(?:-\d+)?$` plus pre-launch directory snapshotting in `scaling/launch.py`.
-4. **`scripts/run.py` misconfigurations:** Wrong default `--task-dir` (`task/agent`), mandatory Msgboard reset on `N=1`, and missing `mode`/`min_delta_f1`/`world-bot` on fresh `/_admin/reset`. **Fix:** Slice 1 derives default `--task-dir` from chosen spec's `task.path`, skips Msgboard when spec omits `message_board`, and passes full reset parameters.
+4. **`scripts/run.py` misconfigurations:** Wrong default `--task-dir` (`task/agent`), mandatory Msgboard reset on `N=1`, missing `mode`/`min_delta_f1`/`world-bot`/`baseline-v0` on fresh `/_admin/reset`, and `--dry-run` mutating `pipeline.bundle`. **Fix:** Slice 1 derives default `--task-dir` from chosen spec's `task.path`, skips Msgboard when spec omits `message_board`, provisions `world-bot` + evaluates baseline anchor on fresh resets, and defers bundle creation past `--dry-run`.
 5. **Active-run overwrite & `dev_leaderboard` truncation (`services/world.py:785-808, 1038`):** `dev_leaderboard` omits `promoted` and truncates at `LIMIT 200` (prior runs exceeded 215 evals). **Fix:** Slices 1 & 2 guard active `run_id` via `GET /_admin/state`, and Slice 2 reads untruncated `state["candidates"]`.
 6. **SQLite PK collision & budget exhaustion on `eval_test.py` retry:** Re-posting `test-<cid>` fails `PRIMARY KEY` *after* paying for 60-PDF eval, and bumping budget only on `idx == 0` fails mid-batch. **Fix:** Slice 2 skips existing `split == "test"` rows in `state["candidates"]`, dynamically bumps whenever `remaining_usd < headroom_usd`, and atomically checkpoints `test_trajectory.json` after each candidate.
 7. **Token double-counting, EOF loss & `test-*` spend pollution:** Pi `reasoning` is already inside `output`; `cache_write` bills at `input` price; killed turns at shutdown need EOF flush; failed GPU training jobs write `spend_ledger` without `events.jsonl`; post-run `eval_test.py` appends `test-*` rows to `spend_ledger`. **Fix:** Slice 3 mirrors `health.py`/`prices.py` exactly (verified by CI parity test), flushes at EOF, computes `world_usd` from `spend_ledger` excluding `split == "test"` evals, and verifies checksum against `legion_run.json`.
@@ -167,5 +168,5 @@ Slice 5's core deliverable (JSON/Markdown stats) is pure stdlib and text-verifie
 ## Known Unknowns & Deferred Choices
 
 - **Exact `N=1` burn rate at `AGENT_MAX_TURNS=50`:** Prior `N=1` burned \$1.24 in 2h (`~0.62/hr`), projecting ~6.5h for \$4.00. Defaults (`12h` loop, `16h` trial, `12.5h` timeout) give ~2× headroom; if the first real `N=1` pilot burns slower or faster, `LOOP_UNTIL`/`TRIAL_HOURS` can be tuned via CLI flags without code changes.
-- **Number of `N=1` seeds ($S$) vs max $N=8$:** With $S \ge 8$ `N=1` seeds, strict without-replacement Independent Best-of-$k$ covers the entire $k \in \{2, 4, 8\}$ ladder; with $S \in \{3, 4\}$ seeds, strict without-replacement covers $k \le S$ and Slice 5 automatically reports the closed-form i.i.d. empirical-CDF estimate for $k > S$ in a clearly labeled sensitivity section (never silently mixing replacement regimes).
+- **Number of `N=1` seeds ($S$) vs max $N=16$:** With $S \ge 16$ `N=1` seeds, strict without-replacement Independent Best-of-$k$ covers the entire $k \in \{4, 16\}$ ladder; with $S \in \{3, 4\}$ seeds, strict without-replacement covers $k \le S$ and Slice 5 automatically reports the closed-form i.i.d. empirical-CDF estimate for $k > S$ in a clearly labeled sensitivity section with paired bootstrap CIs (never silently mixing replacement regimes).
 - **Deferred (future work, explicitly outside this spec):** Periodic context resets/forgetting (`arXiv:2610.20563`), heterogeneous model-family swarms, and Pareto-mode scaling sweeps.

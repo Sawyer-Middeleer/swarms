@@ -17,10 +17,9 @@ import itertools
 import math
 import random
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
-from typing import Any
+from dataclasses import dataclass
 
-from scaling.timeline import AlignedEvent, RunTimeline
+from scaling.timeline import AlignedEvent, RunTimeline, cumulative_agent_spend_at, parse_iso_epoch
 
 _FINAL_ATTR_FOR_X = {
     "agent_total_tokens": "final_agent_tokens",
@@ -44,9 +43,6 @@ class OrdFit:
     degenerate: bool
     reason: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
 class BootstrapCI:
@@ -57,9 +53,6 @@ class BootstrapCI:
     ci_high: float | None
     valid_draws: int
     total_draws: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -85,28 +78,6 @@ class OrdAxisAnalysis:
     degenerate_draws_indep_iid: int
     ladder_curves: dict[str, list[dict[str, float | None]]]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "x_axis": self.x_axis,
-            "grid": list(self.grid),
-            "n_values_swarm": list(self.n_values_swarm),
-            "n_values_indep_wor": list(self.n_values_indep_wor),
-            "n_values_indep_iid": list(self.n_values_indep_iid),
-            "n1_seed_count": self.n1_seed_count,
-            "swarm_fit": self.swarm_fit.to_dict(),
-            "indep_wor_fit": self.indep_wor_fit.to_dict(),
-            "indep_iid_fit": self.indep_iid_fit.to_dict(),
-            "lambda_swarm": self.lambda_swarm.to_dict(),
-            "lambda_indep_wor": self.lambda_indep_wor.to_dict(),
-            "delta_lambda_wor": self.delta_lambda_wor.to_dict(),
-            "lambda_indep_iid_sensitivity": self.lambda_indep_iid_sensitivity.to_dict(),
-            "delta_lambda_iid_sensitivity": self.delta_lambda_iid_sensitivity.to_dict(),
-            "degenerate_draws_swarm": self.degenerate_draws_swarm,
-            "degenerate_draws_indep_wor": self.degenerate_draws_indep_wor,
-            "degenerate_draws_indep_iid": self.degenerate_draws_indep_iid,
-            "ladder_curves": self.ladder_curves,
-        }
-
 
 @dataclass(frozen=True)
 class MilestoneArmStats:
@@ -121,9 +92,6 @@ class MilestoneArmStats:
     censored_median_x: float | None
     wall_speedup_vs_n1: float | None
     compute_multiplier_vs_n1: float | None
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 def eval_step_at(
@@ -176,8 +144,18 @@ def build_shared_log2_grid(
     if x_hi <= floor_val:
         return []
 
-    x_lo = min(first_pos) if first_pos else max(floor_val, x_hi / 32.0)
-    x_lo = max(floor_val, min(x_lo, x_hi * 0.5))
+    if first_pos:
+        ordered_first = sorted(first_pos)
+        mid = len(ordered_first) // 2
+        median_first = (
+            ordered_first[mid]
+            if len(ordered_first) % 2 == 1
+            else 0.5 * (ordered_first[mid - 1] + ordered_first[mid])
+        )
+        raw_lo = max(median_first, x_hi / 32.0)
+    else:
+        raw_lo = x_hi / 32.0
+    x_lo = max(floor_val, min(raw_lo, x_hi * 0.5))
     if x_lo >= x_hi:
         x_lo = max(floor_val, x_hi * 0.25)
     if x_lo >= x_hi:
@@ -187,6 +165,39 @@ def build_shared_log2_grid(
     hi2 = math.log2(x_hi)
     step = (hi2 - lo2) / (n_grid - 1)
     return [2.0 ** (lo2 + i * step) for i in range(n_grid)]
+
+
+def _eval_wall_seconds_at(tl: RunTimeline, *, x_attr: str, x_query: float) -> float:
+    """Interpolate wall-clock seconds at `x_query` via `tl.turn_segments` (falling back to `tl.events`)."""
+    if x_attr == "wall_seconds":
+        return max(0.0, min(x_query, tl.final_wall_seconds))
+    if not tl.turn_segments or x_attr not in ("agent_total_tokens", "agent_usd", "total_usd"):
+        return eval_step_at(tl.events, x_attr=x_attr, y_attr="wall_seconds", x_query=x_query)
+    if x_query <= 0.0:
+        return 0.0
+
+    t0_epoch = parse_iso_epoch(tl.t0_ts)
+    t_lo = min(t0_epoch, min(s.start_ts for s in tl.turn_segments))
+    t_hi = max(t0_epoch + tl.final_wall_seconds, max(s.end_ts for s in tl.turn_segments))
+
+    def _x_at(t_epoch: float) -> float:
+        counts, ag_usd = cumulative_agent_spend_at(tl.turn_segments, t_epoch, prorate_subturn=True)
+        if x_attr == "agent_total_tokens":
+            return float(counts.total_tokens)
+        if x_attr == "agent_usd":
+            return float(ag_usd)
+        return float(ag_usd) + eval_step_at(tl.events, x_attr="ts_epoch", y_attr="world_usd", x_query=t_epoch)
+
+    if x_query >= _x_at(t_hi) - 1e-12:
+        return tl.final_wall_seconds
+    lo, hi = t_lo, t_hi
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        if _x_at(mid) >= x_query - 1e-12:
+            hi = mid
+        else:
+            lo = mid
+    return round(max(0.0, hi - t0_epoch), 3)
 
 
 def _select_dev_winner_test_f1(
@@ -236,7 +247,7 @@ def synthesize_indep_bok_without_replacement(
             (
                 eval_step_at(tl.events, x_attr=x_attr, y_attr="running_best_dev_f1", x_query=per_seed_budget),
                 eval_step_at(tl.events, x_attr=x_attr, y_attr="current_main_test_f1", x_query=per_seed_budget),
-                eval_step_at(tl.events, x_attr=x_attr, y_attr="wall_seconds", x_query=per_seed_budget),
+                _eval_wall_seconds_at(tl, x_attr=x_attr, x_query=per_seed_budget),
             )
             for tl in n1_timelines
         ]
@@ -289,7 +300,7 @@ def synthesize_indep_bok_iid_exact(
             (
                 eval_step_at(tl.events, x_attr=x_attr, y_attr="running_best_dev_f1", x_query=per_seed_budget),
                 eval_step_at(tl.events, x_attr=x_attr, y_attr="current_main_test_f1", x_query=per_seed_budget),
-                eval_step_at(tl.events, x_attr=x_attr, y_attr="wall_seconds", x_query=per_seed_budget),
+                _eval_wall_seconds_at(tl, x_attr=x_attr, x_query=per_seed_budget),
             )
             for tl in n1_timelines
         ]
@@ -449,7 +460,8 @@ def _fit_arms_on_sample(
     *,
     x_attr: str,
     rng: random.Random,
-) -> tuple[OrdFit, OrdFit, OrdFit]:
+    include_wor: bool = True,
+) -> tuple[OrdFit, OrdFit | None, OrdFit]:
     n_sorted = sorted(sample_by_n)
     swarm_samples: list[tuple[int, float, float]] = []
     for n in n_sorted:
@@ -465,7 +477,7 @@ def _fit_arms_on_sample(
     n1_tls = list(sample_by_n.get(1, ()))
     if not n1_tls:
         empty = OrdFit(None, None, None, None, None, None, 0, True, "no N=1 seeds available")
-        return swarm_fit, empty, empty
+        return swarm_fit, (empty if include_wor else None), empty
 
     s = len(n1_tls)
     wor_samples: list[tuple[int, float, float]] = []
@@ -478,10 +490,11 @@ def _fit_arms_on_sample(
                     eval_step_at(tl.events, x_attr=x_attr, y_attr="current_main_test_f1", x_query=t_val)
                     for tl in n1_tls
                 ) / s
-                wor_samples.append((1, t_val, mean_f1))
+                if include_wor:
+                    wor_samples.append((1, t_val, mean_f1))
                 iid_samples.append((1, t_val, mean_f1))
         else:
-            if n <= s:
+            if include_wor and n <= s:
                 wor_curve = synthesize_indep_bok_without_replacement(
                     n1_tls, n, grid, x_attr=x_attr, rng=rng
                 )
@@ -491,7 +504,8 @@ def _fit_arms_on_sample(
             for pt in iid_curve:
                 iid_samples.append((n, pt["x"], pt["test_f1"]))
 
-    return swarm_fit, fit_ord_ols(wor_samples), fit_ord_ols(iid_samples)
+    wor_fit = fit_ord_ols(wor_samples) if include_wor else None
+    return swarm_fit, wor_fit, fit_ord_ols(iid_samples)
 
 
 def bootstrap_ord_comparison(
@@ -512,7 +526,10 @@ def bootstrap_ord_comparison(
     n_indep_iid = n_sorted if s >= 1 else ()
 
     rng = random.Random(seed)
-    swarm_fit, wor_fit, iid_fit = _fit_arms_on_sample(timelines_by_n, grid, x_attr=x_attr, rng=rng)
+    swarm_fit, wor_fit, iid_fit = _fit_arms_on_sample(
+        timelines_by_n, grid, x_attr=x_attr, rng=rng, include_wor=True
+    )
+    assert wor_fit is not None
 
     # Build ladder curves for plotting & tables.
     ladder_curves: dict[str, list[dict[str, float | None]]] = {}
@@ -561,13 +578,12 @@ def bootstrap_ord_comparison(
             ]
 
     # Paired stratified seed-cluster bootstrap: resample whole runs within each N stratum.
+    # WOR is excluded inside with-replacement bootstrap draws (resampling N=1 seeds with replacement
+    # violates without-replacement semantics); paired CIs are computed on the exact i.i.d. functional.
     sw_draws: list[float] = []
-    wor_draws: list[float] = []
-    dwor_draws: list[float] = []
     iid_draws: list[float] = []
     diid_draws: list[float] = []
     deg_sw = 0
-    deg_wor = 0
     deg_iid = 0
 
     for _ in range(n_boot):
@@ -575,17 +591,11 @@ def bootstrap_ord_comparison(
             n: [rng.choice(timelines_by_n[n]) for _ in range(len(timelines_by_n[n]))]
             for n in n_sorted
         }
-        b_sw, b_wor, b_iid = _fit_arms_on_sample(boot_by_n, grid, x_attr=x_attr, rng=rng)
+        b_sw, _, b_iid = _fit_arms_on_sample(boot_by_n, grid, x_attr=x_attr, rng=rng, include_wor=False)
         if b_sw.lambda_hat is not None:
             sw_draws.append(b_sw.lambda_hat)
         else:
             deg_sw += 1
-        if b_wor.lambda_hat is not None:
-            wor_draws.append(b_wor.lambda_hat)
-            if b_sw.lambda_hat is not None:
-                dwor_draws.append(b_sw.lambda_hat - b_wor.lambda_hat)
-        else:
-            deg_wor += 1
         if b_iid.lambda_hat is not None:
             iid_draws.append(b_iid.lambda_hat)
             if b_sw.lambda_hat is not None:
@@ -615,12 +625,24 @@ def bootstrap_ord_comparison(
         indep_wor_fit=wor_fit,
         indep_iid_fit=iid_fit,
         lambda_swarm=_make_ci(swarm_fit.lambda_hat, sw_draws, n_boot),
-        lambda_indep_wor=_make_ci(wor_fit.lambda_hat, wor_draws, n_boot),
-        delta_lambda_wor=_make_ci(delta_wor_est, dwor_draws, n_boot),
+        lambda_indep_wor=BootstrapCI(
+            estimate=round(wor_fit.lambda_hat, 6) if wor_fit.lambda_hat is not None else None,
+            ci_low=None,
+            ci_high=None,
+            valid_draws=0,
+            total_draws=0,
+        ),
+        delta_lambda_wor=BootstrapCI(
+            estimate=round(delta_wor_est, 6) if delta_wor_est is not None else None,
+            ci_low=None,
+            ci_high=None,
+            valid_draws=0,
+            total_draws=0,
+        ),
         lambda_indep_iid_sensitivity=_make_ci(iid_fit.lambda_hat, iid_draws, n_boot),
         delta_lambda_iid_sensitivity=_make_ci(delta_iid_est, diid_draws, n_boot),
         degenerate_draws_swarm=deg_sw,
-        degenerate_draws_indep_wor=deg_wor,
+        degenerate_draws_indep_wor=0,
         degenerate_draws_indep_iid=deg_iid,
         ladder_curves=ladder_curves,
     )

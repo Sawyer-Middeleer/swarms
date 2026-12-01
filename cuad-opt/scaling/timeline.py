@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +21,7 @@ from scaling.schemas import (
     MissingRunArtifactError,
     RunMeta,
     assert_required_run_files,
+    is_baseline_candidate_id,
     load_json_object,
     load_run_meta,
     load_test_trajectory,
@@ -96,16 +97,6 @@ class TokenCounts:
             reasoning=self.reasoning - other.reasoning,
         )
 
-    def to_dict(self) -> dict[str, int]:
-        return {
-            "input": self.input,
-            "output": self.output,
-            "cache_read": self.cache_read,
-            "cache_write": self.cache_write,
-            "reasoning": self.reasoning,
-            "total_tokens": self.total_tokens,
-        }
-
 
 @dataclass(frozen=True)
 class ModelPrice:
@@ -148,23 +139,6 @@ class TimelineIntegrity:
     clock_skew_warning: str | None
     warnings: tuple[str, ...]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "checksum_ok": self.checksum_ok,
-            "parsed_tokens": self.parsed_tokens.to_dict(),
-            "reported_tokens": self.reported_tokens.to_dict(),
-            "token_delta": self.token_delta.to_dict(),
-            "parsed_agent_usd": self.parsed_agent_usd,
-            "reported_agent_usd": self.reported_agent_usd,
-            "usd_delta": self.usd_delta,
-            "budget_overshoot_ratio": self.budget_overshoot_ratio,
-            "cache_read_share": self.cache_read_share,
-            "world_budget_utilization": self.world_budget_utilization,
-            "attribution_mode": self.attribution_mode,
-            "clock_skew_warning": self.clock_skew_warning,
-            "warnings": list(self.warnings),
-        }
-
 
 @dataclass(frozen=True)
 class AlignedEvent:
@@ -195,9 +169,6 @@ class AlignedEvent:
     world_usd: float
     total_usd: float
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
 class RunTimeline:
@@ -214,20 +185,6 @@ class RunTimeline:
     final_total_usd: float
     final_wall_seconds: float
     schema_version: int = SCHEMA_VERSION
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "run_meta": self.run_meta.to_dict(),
-            "t0_ts": self.t0_ts,
-            "integrity": self.integrity.to_dict(),
-            "final_agent_tokens": self.final_agent_tokens,
-            "final_agent_usd": self.final_agent_usd,
-            "final_world_usd": self.final_world_usd,
-            "final_total_usd": self.final_total_usd,
-            "final_wall_seconds": self.final_wall_seconds,
-            "events": [e.to_dict() for e in self.events],
-        }
 
 
 def _extract_tokens(raw: Mapping[str, Any] | None) -> TokenCounts:
@@ -287,25 +244,49 @@ def extract_price_tables(
     spec = legion_run.get("spec") if isinstance(legion_run.get("spec"), Mapping) else {}
     top_pricing = spec.get("pricing")
     top_model = spec.get("model")
-    if isinstance(top_pricing, list) and len(top_pricing) == 3 and isinstance(top_model, str) and top_model:
+    has_top = isinstance(top_pricing, list) and len(top_pricing) == 3 and isinstance(top_model, str) and bool(top_model)
+    if has_top:
         default_table[top_model] = _pinned_price(top_pricing)
 
-    type_tables: dict[str, dict[str, ModelPrice]] = {"__default__": default_table}
+    extracted_types: dict[str, tuple[str, ModelPrice]] = {}
     types_doc = spec.get("types") if isinstance(spec.get("types"), Mapping) else {}
     for type_name, tspec in types_doc.items():
         if not isinstance(tspec, Mapping):
             continue
-        table = dict(default_table)
+        mid: str | None = None
+        prow: Any = None
         resolved = tspec.get("resolved_model")
         if isinstance(resolved, Mapping):
-            mid = resolved.get("model_id") or tspec.get("model")
-            prow = resolved.get("pricing")
-            if isinstance(mid, str) and mid and isinstance(prow, list) and len(prow) == 3:
-                table[mid] = _pinned_price(prow)
-        elif isinstance(tspec.get("pricing"), list) and len(tspec["pricing"]) == 3:
-            mid = tspec.get("model") or top_model
-            if isinstance(mid, str) and mid:
-                table[mid] = _pinned_price(tspec["pricing"])
+            r_prow = resolved.get("pricing")
+            if isinstance(r_prow, list) and len(r_prow) == 3:
+                r_mid = resolved.get("model_id") or tspec.get("model") or top_model
+                if isinstance(r_mid, str) and r_mid:
+                    mid = r_mid
+                    prow = r_prow
+        if mid is None and isinstance(tspec.get("pricing"), list) and len(tspec["pricing"]) == 3:
+            t_mid = tspec.get("model") or top_model
+            if isinstance(t_mid, str) and t_mid:
+                mid = t_mid
+                prow = tspec["pricing"]
+        if mid is not None and prow is not None:
+            extracted_types[str(type_name)] = (mid, _pinned_price(prow))
+
+    if not has_top and extracted_types:
+        by_model: dict[str, set[ModelPrice]] = {}
+        for mid, price in extracted_types.values():
+            by_model.setdefault(mid, set()).add(price)
+        for mid, price_set in by_model.items():
+            if len(price_set) == 1:
+                default_table[mid] = next(iter(price_set))
+
+    type_tables: dict[str, dict[str, ModelPrice]] = {"__default__": default_table}
+    for type_name, tspec in types_doc.items():
+        if not isinstance(tspec, Mapping):
+            continue
+        table = dict(default_table)
+        entry = extracted_types.get(str(type_name))
+        if entry is not None:
+            table[entry[0]] = entry[1]
         type_tables[str(type_name)] = table
 
     agent_types: dict[str, str] = {}
@@ -428,9 +409,9 @@ def parse_legion_turn_segments(
         elif ev_type == "turn_started" or ev_type.startswith("session_"):
             held = held_usage.pop(agent, {})
             prev_end = held_last_ts.pop(agent, ts_val)
-            prev_start = turn_start.pop(agent, prev_end)
+            prev_start = min(turn_start.pop(agent, prev_end), prev_end)
             if held:
-                _emit_models(agent, held, prev_start, ts_val, "message_fallback")
+                _emit_models(agent, held, prev_start, prev_end, "message_fallback")
             if ev_type == "turn_started":
                 turn_start[agent] = ts_val
 
@@ -446,10 +427,16 @@ def parse_legion_turn_segments(
 
     parsed_tokens = TokenCounts()
     parsed_usd_raw = 0.0
+    non_eof_tokens = TokenCounts()
+    non_eof_usd_raw = 0.0
     for seg in segments:
         parsed_tokens = parsed_tokens + seg.tokens
         parsed_usd_raw += seg.usd
+        if seg.source != "eof_flush":
+            non_eof_tokens = non_eof_tokens + seg.tokens
+            non_eof_usd_raw += seg.usd
     parsed_usd = round(parsed_usd_raw, 6)
+    non_eof_usd = round(non_eof_usd_raw, 6)
 
     reported_tokens = _sum_reported_tokens(legion_run)
     totals_doc = legion_run.get("totals") if isinstance(legion_run.get("totals"), Mapping) else {}
@@ -457,34 +444,33 @@ def parse_legion_turn_segments(
 
     token_delta = parsed_tokens - reported_tokens
     usd_delta = round(parsed_usd - reported_usd, 6)
+    non_eof_token_delta = non_eof_tokens - reported_tokens
+    non_eof_usd_delta = round(non_eof_usd - reported_usd, 6)
+
     usd_tol = max(usd_tol_abs, usd_tol_rel * abs(reported_usd))
-    usd_ok = abs(usd_delta) <= usd_tol
-    # Token counts match reported tokens unless killed turns were flushed at EOF (which health.py skips).
+    usd_ok = abs(non_eof_usd_delta) <= usd_tol
+    tok_ok = (
+        non_eof_token_delta.input == 0
+        and non_eof_token_delta.output == 0
+        and non_eof_token_delta.cache_read == 0
+        and non_eof_token_delta.cache_write == 0
+    )
     has_eof_flushes = any(s.source == "eof_flush" for s in segments)
-    tok_exact = (
-        token_delta.input == 0
-        and token_delta.output == 0
-        and token_delta.cache_read == 0
-        and token_delta.cache_write == 0
-    )
-    tok_ok = tok_exact or (
-        has_eof_flushes
-        and token_delta.input >= 0
-        and token_delta.output >= 0
-        and token_delta.cache_read >= 0
-        and token_delta.cache_write >= 0
-    )
     checksum_ok = usd_ok and tok_ok
 
     warnings: list[str] = []
     if has_eof_flushes:
         warnings.append("Flushed assistant message usage from turn(s) cut off at EOF.")
     if not tok_ok:
-        warnings.append(f"Token delta vs legion_run.json totals: {token_delta.to_dict()}")
+        warnings.append(
+            "Token delta (non-EOF) vs legion_run.json totals: "
+            f"input={non_eof_token_delta.input}, output={non_eof_token_delta.output}, "
+            f"cache_read={non_eof_token_delta.cache_read}, cache_write={non_eof_token_delta.cache_write}"
+        )
     if not usd_ok:
         warnings.append(
-            f"Agent USD delta vs legion_run.json totals: parsed=${parsed_usd:.6f}, "
-            f"reported=${reported_usd:.6f} (delta=${usd_delta:+.6f}, tol=${usd_tol:.6f})"
+            f"Agent USD delta (non-EOF) vs legion_run.json totals: non_eof=${non_eof_usd:.6f}, "
+            f"reported=${reported_usd:.6f} (delta=${non_eof_usd_delta:+.6f}, tol=${usd_tol:.6f})"
         )
 
     cache_read_share = round(parsed_tokens.cache_read / max(1, parsed_tokens.total_tokens), 6)
@@ -545,20 +531,36 @@ def cumulative_agent_spend_at(
     return counts, round(usd, 6)
 
 
-def _load_filtered_world_spend_ledger(export_doc: Mapping[str, Any]) -> list[tuple[float, float]]:
-    """Return sorted `(ts_epoch, cost_usd)` from `spend_ledger` excluding post-run `test` evals."""
+def iter_opt_world_spend_rows(export_doc: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Return `spend_ledger` rows belonging to optimization (`dev`/`smoke`/training), excluding `test` evals."""
     test_eval_ids = {
         str(c["candidate_id"])
         for c in (export_doc.get("candidates") or [])
         if isinstance(c, Mapping) and c.get("split") == "test" and c.get("candidate_id")
     }
-    rows: list[tuple[float, float]] = []
+    kept: list[Mapping[str, Any]] = []
     for row in export_doc.get("spend_ledger") or []:
         if not isinstance(row, Mapping):
             continue
         eval_id = str(row.get("eval_id") or "")
         if eval_id in test_eval_ids or eval_id.startswith("test-"):
             continue
+        kept.append(row)
+    return kept
+
+
+def sum_opt_world_spend_usd(export_doc: Mapping[str, Any]) -> float | None:
+    """Sum optimization-only World `spend_ledger` rows; return None if `spend_ledger` is absent."""
+    if not isinstance(export_doc.get("spend_ledger"), list):
+        return None
+    total = sum(float(row.get("cost_usd", 0.0)) for row in iter_opt_world_spend_rows(export_doc))
+    return round(total, 6)
+
+
+def _load_filtered_world_spend_ledger(export_doc: Mapping[str, Any]) -> list[tuple[float, float]]:
+    """Return sorted `(ts_epoch, cost_usd)` from `spend_ledger` excluding post-run `test` evals."""
+    rows: list[tuple[float, float]] = []
+    for row in iter_opt_world_spend_rows(export_doc):
         ts_str = row.get("ts")
         if not ts_str:
             continue
@@ -602,11 +604,10 @@ def build_run_timeline(
 
     test_by_dev_id = {pt.dev_candidate_id: pt for pt in test_traj.points}
     baseline_pt = next((pt for pt in test_traj.points if pt.is_baseline), None)
-    if baseline_pt is None and test_traj.points:
-        baseline_pt = test_traj.points[0]
 
     spend_rows = _load_filtered_world_spend_ledger(export_doc)
-    final_opt_world_usd = round(sum(cost for _, cost in spend_rows), 6)
+    led_total = sum_opt_world_spend_usd(export_doc)
+    final_opt_world_usd = led_total if led_total is not None else round(sum(cost for _, cost in spend_rows), 6)
 
     def _cum_world_usd(ts_epoch: float) -> float:
         total = 0.0
@@ -636,7 +637,7 @@ def build_run_timeline(
     skew_notes: list[str] = []
     for ts_val, _, ev in raw_world_events:
         cid = str(ev.get("candidate_id") or "")
-        if cid == "baseline-v0" or cid.startswith("baseline-"):
+        if is_baseline_candidate_id(cid):
             continue
         if ts_val < t0_epoch - 30.0:
             skew_notes.append(f"event {cid or ev.get('artifact_name')} precedes started_at by {t0_epoch - ts_val:.1f}s")
@@ -645,6 +646,39 @@ def build_run_timeline(
             skew_notes.append(f"event {cid or ev.get('artifact_name')} trails ended_at by {ts_val - ended_epoch:.1f}s")
             break
     clock_skew_warning = "; ".join(skew_notes) if skew_notes else None
+
+    # Audit completeness of test_trajectory.json against promoted/baseline dev candidates.
+    dev_baselines: set[str] = set()
+    promoted_dev_ids: set[str] = set()
+    for _, _, ev in raw_world_events:
+        if ev.get("kind") == "evaluate" and ev.get("split") == "dev":
+            cid = str(ev.get("candidate_id") or "")
+            if not cid:
+                continue
+            if is_baseline_candidate_id(cid):
+                dev_baselines.add(cid)
+            elif bool(ev.get("promoted", False)):
+                promoted_dev_ids.add(cid)
+    for c in export_doc.get("candidates") or []:
+        if isinstance(c, Mapping) and c.get("split") == "dev" and c.get("candidate_id"):
+            cid = str(c["candidate_id"])
+            if is_baseline_candidate_id(cid):
+                dev_baselines.add(cid)
+            elif int(c.get("promoted", 0) or 0) == 1:
+                promoted_dev_ids.add(cid)
+
+    missing_test_msgs: list[str] = []
+    if dev_baselines and baseline_pt is None:
+        missing_test_msgs.append(
+            f"Baseline dev candidate ({', '.join(sorted(dev_baselines))}) missing from test_trajectory.json"
+        )
+    missing_promoted = sorted(promoted_dev_ids - set(test_by_dev_id))
+    if missing_promoted:
+        missing_test_msgs.append(
+            f"Promoted dev candidate(s) missing from test_trajectory.json: {', '.join(missing_promoted)}"
+        )
+    if missing_test_msgs and strict_checksum:
+        raise TimelineIntegrityError(f"Run {run_meta.run_id}: {'; '.join(missing_test_msgs)}")
 
     base_dev_f1 = baseline_pt.dev_combined_f1 if baseline_pt is not None else 0.0
     base_test_f1 = baseline_pt.test_combined_f1 if baseline_pt is not None else 0.0
@@ -656,7 +690,7 @@ def build_run_timeline(
             wall_seconds=0.0,
             kind="baseline",
             split="dev",
-            candidate_id=baseline_pt.dev_candidate_id if baseline_pt else "baseline-v0",
+            candidate_id=baseline_pt.dev_candidate_id if baseline_pt else None,
             artifact_name=None,
             agent="baseline",
             is_baseline=True,
@@ -685,7 +719,7 @@ def build_run_timeline(
     for ts_val, _, ev in raw_world_events:
         kind = str(ev["kind"])
         cid = str(ev.get("candidate_id") or "") if kind == "evaluate" else None
-        if cid and (cid == "baseline-v0" or cid.startswith("baseline-")):
+        if is_baseline_candidate_id(cid):
             continue
 
         split = str(ev.get("split") or "") if kind == "evaluate" else ""
@@ -749,6 +783,12 @@ def build_run_timeline(
     overshoot = round(base_integrity.parsed_agent_usd / max(1e-9, run_meta.budget_usd), 4)
     world_util = round(final_opt_world_usd / max(1e-9, run_meta.world_budget_usd), 4)
     all_warnings = list(base_integrity.warnings)
+    all_warnings.extend(missing_test_msgs)
+    for pt in test_traj.points:
+        if pt.error_count > 0:
+            all_warnings.append(
+                f"Hidden-test eval for {pt.dev_candidate_id} recorded error_count={pt.error_count} (partial/poisoned score)"
+            )
     if clock_skew_warning:
         all_warnings.append(f"Clock skew detected: {clock_skew_warning}")
 

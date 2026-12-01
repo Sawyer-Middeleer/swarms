@@ -20,6 +20,7 @@ from scaling.schemas import (
     TestTrajectory,
     TestTrajectoryPoint,
     assert_required_run_files,
+    is_baseline_candidate_id,
     load_run_meta,
     load_test_trajectory,
     save_run_meta,
@@ -30,7 +31,6 @@ from scaling.schemas import (
 def _sample_run_meta(run_id: str = "cuad-n4-s1", agents: int = 4, seed: int = 1) -> RunMeta:
     return RunMeta(
         run_id=run_id,
-        backend="modal",
         agents=agents,
         seed=seed,
         mode="no_llm_accuracy",
@@ -63,15 +63,29 @@ def test_run_meta_round_trip_and_strict_validation(tmp_path: Path) -> None:
     assert loaded == meta
     assert loaded.schema_version == SCHEMA_VERSION
 
-    bad = meta.to_dict()
+    bad = meta.model_dump(mode="json")
     bad["schema_version"] = 99
     with pytest.raises(ScalingSchemaError, match="schema_version"):
         RunMeta.from_dict(bad)
 
-    bad2 = meta.to_dict()
+    bad["schema_version"] = True
+    with pytest.raises(ScalingSchemaError, match="schema_version"):
+        RunMeta.from_dict(bad)
+
+    bad2 = meta.model_dump(mode="json")
     bad2["agents"] = 0
     with pytest.raises(ScalingSchemaError, match="agents"):
         RunMeta.from_dict(bad2)
+
+    bad3 = meta.model_dump(mode="json")
+    bad3["seed"] = True
+    with pytest.raises(ScalingSchemaError):
+        RunMeta.from_dict(bad3)
+
+    bad4 = meta.model_dump(mode="json")
+    bad4["budget_usd"] = "2.0"
+    with pytest.raises(ScalingSchemaError):
+        RunMeta.from_dict(bad4)
 
 
 def test_test_trajectory_round_trip_and_validation(tmp_path: Path) -> None:
@@ -115,7 +129,7 @@ def test_test_trajectory_round_trip_and_validation(tmp_path: Path) -> None:
     save_test_trajectory(tmp_path / "test_trajectory.json", traj)
     assert load_test_trajectory(tmp_path) == traj
 
-    bad = traj.to_dict()
+    bad = traj.model_dump(mode="json")
     bad["split"] = "dev"
     with pytest.raises(ScalingSchemaError, match="split='test'"):
         TestTrajectory.from_dict(bad)
@@ -132,16 +146,27 @@ def test_manifest_rejects_duplicate_ids_and_coordinates() -> None:
         "world_budget_usd": 15.0,
         "runs_dir": "runs",
         "runs": [
-            ManifestRunEntry("r1", 1, 1).to_dict(),
-            ManifestRunEntry("r2", 1, 1).to_dict(),
+            ManifestRunEntry(run_id="r1", agents=1, seed=1).model_dump(mode="json"),
+            ManifestRunEntry(run_id="r2", agents=1, seed=1).model_dump(mode="json"),
         ],
     }
     with pytest.raises(ScalingSchemaError, match="duplicate \\(agents, seed\\)"):
         ScalingManifest.from_dict(base)
 
-    base["runs"] = [ManifestRunEntry("r1", 1, 1).to_dict(), ManifestRunEntry("r1", 4, 1).to_dict()]
+    base["runs"] = [
+        ManifestRunEntry(run_id="r1", agents=1, seed=1).model_dump(mode="json"),
+        ManifestRunEntry(run_id="r1", agents=4, seed=1).model_dump(mode="json"),
+    ]
     with pytest.raises(ScalingSchemaError, match="duplicate run_id"):
         ScalingManifest.from_dict(base)
+
+
+def test_is_baseline_candidate_id_helper() -> None:
+    assert is_baseline_candidate_id("baseline-v0") is True
+    assert is_baseline_candidate_id("baseline-v1") is True
+    assert is_baseline_candidate_id("c1") is False
+    assert is_baseline_candidate_id("") is False
+    assert is_baseline_candidate_id(None) is False
 
 
 def test_assert_required_run_files_hard_cutover(tmp_path: Path) -> None:

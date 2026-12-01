@@ -11,7 +11,13 @@ import httpx
 import pytest
 
 from scaling.schemas import load_test_trajectory
-from scaling.test_eval import compute_budget_bump, partition_existing_tests, select_trajectory_targets
+from scaling.test_eval import (
+    compute_budget_bump,
+    find_errored_tests,
+    merge_trajectory_points,
+    partition_existing_tests,
+    select_trajectory_targets,
+)
 
 
 def _dev_row(
@@ -105,8 +111,8 @@ def test_eval_test_idempotent_resume_and_adaptive_budget_bump(tmp_path: Path, mo
     monkeypatch.setattr(eval_mod, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(
         eval_mod,
-        "_load_env",
-        lambda: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
+        "load_env",
+        lambda root=None, **kw: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
     )
 
     state_candidates = [
@@ -177,8 +183,8 @@ def test_eval_test_checkpoints_incrementally_before_mid_batch_failure(tmp_path: 
     monkeypatch.setattr(eval_mod, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(
         eval_mod,
-        "_load_env",
-        lambda: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
+        "load_env",
+        lambda root=None, **kw: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
     )
 
     state_candidates = [
@@ -221,3 +227,133 @@ def test_eval_test_checkpoints_incrementally_before_mid_batch_failure(tmp_path: 
     assert [pt.dev_candidate_id for pt in traj.points] == ["baseline-v0", "c1"]
     assert compute_budget_bump(remaining_usd=0.5, headroom_usd=1.0, bump_step_usd=2.0) == 2.0
     assert compute_budget_bump(remaining_usd=1.5, headroom_usd=1.0, bump_step_usd=2.0) == 0.0
+
+
+def test_partition_excludes_errored_tests_and_eval_test_refuses_poisoned_rows(
+    tmp_path: Path, monkeypatch
+) -> None:
+    eval_mod = importlib.import_module("scripts.eval_test")
+    monkeypatch.setattr(eval_mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        eval_mod,
+        "load_env",
+        lambda root=None, **kw: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
+    )
+
+    errored_c1 = _test_row("c1", 0.0)
+    errored_c1["error_count"] = 60
+    cands = [
+        _dev_row("baseline-v0", "2026-12-01T10:00:00+00:00", 0.52, promoted=0, agent="baseline"),
+        _dev_row("c1", "2026-12-01T10:10:00+00:00", 0.60, promoted=1),
+        _test_row("baseline-v0", 0.457, cost=0.0),
+        errored_c1,
+    ]
+    targets = select_trajectory_targets(cands)
+    cached, pending = partition_existing_tests(targets, cands)
+    assert list(cached) == ["baseline-v0"]
+    assert [t.dev_candidate_id for t in pending] == ["c1"]
+    assert list(find_errored_tests(targets, cands)) == ["c1"]
+
+    # Case A: pre-existing error_count > 0 in World state aborts cleanly with exit 1.
+    def handler_pre_errored(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://world.test/_admin/state":
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": "err-run",
+                    "mode": "no_llm_accuracy",
+                    "min_delta_f1": 0.005,
+                    "budget": {"remaining_usd": 5.0},
+                    "candidates": cands,
+                },
+            )
+        raise AssertionError("Should abort before calling eval_split")
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        eval_mod.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler_pre_errored), **kw)
+    )
+    assert eval_mod.main(["--run-id", "err-run"]) == 1
+    assert not (tmp_path / "runs" / "err-run" / "test_trajectory.json").exists()
+
+    # Case B: mid-batch eval returns error_count > 0 -> preserves prior clean checkpoints, refuses poisoned row, exits 1.
+    clean_cands = [c for c in cands if c.get("candidate_id") != "test-c1"]
+
+    def handler_live_error(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://world.test/_admin/state":
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": "err-run-2",
+                    "mode": "no_llm_accuracy",
+                    "min_delta_f1": 0.005,
+                    "budget": {"remaining_usd": 5.0},
+                    "candidates": clean_cands,
+                },
+            )
+        if str(request.url) == "https://world.test/_admin/eval_split":
+            res = _test_row("c1", 0.0, cost=0.02)
+            res["error_count"] = 60
+            return httpx.Response(200, json={"ok": True, "result": res})
+        raise AssertionError(f"Unexpected call: {request.url}")
+
+    monkeypatch.setattr(
+        eval_mod.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler_live_error), **kw)
+    )
+    assert eval_mod.main(["--run-id", "err-run-2"]) == 1
+    traj = load_test_trajectory(tmp_path / "runs" / "err-run-2")
+    assert [pt.dev_candidate_id for pt in traj.points] == ["baseline-v0"]
+
+
+def test_eval_test_candidates_subset_merges_existing_trajectory_chronologically(
+    tmp_path: Path, monkeypatch
+) -> None:
+    eval_mod = importlib.import_module("scripts.eval_test")
+    monkeypatch.setattr(eval_mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        eval_mod,
+        "load_env",
+        lambda root=None, **kw: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
+    )
+
+    state_candidates = [
+        _dev_row("baseline-v0", "2026-12-01T10:00:00+00:00", 0.52, promoted=0, agent="baseline"),
+        _dev_row("c1", "2026-12-01T10:10:00+00:00", 0.60, promoted=1),
+        _dev_row("c2", "2026-12-01T10:20:00+00:00", 0.65, promoted=0),
+        _dev_row("c3", "2026-12-01T10:30:00+00:00", 0.70, promoted=1),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://world.test/_admin/state":
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": "merge-run",
+                    "mode": "no_llm_accuracy",
+                    "min_delta_f1": 0.005,
+                    "budget": {"remaining_usd": 5.0},
+                    "candidates": state_candidates,
+                },
+            )
+        if str(request.url) == "https://world.test/_admin/eval_split":
+            body = json.loads(request.content.decode("utf-8"))
+            res = _test_row(body["parent_id"], 0.62, cost=0.10)
+            res["budget"] = {"remaining_usd": 4.9}
+            return httpx.Response(200, json={"ok": True, "result": res})
+        raise AssertionError(f"Unexpected call: {request.url}")
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        eval_mod.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw)
+    )
+
+    # First run evaluates promoted history: baseline-v0, c1, c3 (total cost 0.30).
+    assert eval_mod.main(["--run-id", "merge-run"]) == 0
+    # Add c2 subset: must merge with existing trajectory rather than overwriting baseline-v0, c1, c3!
+    assert eval_mod.main(["--run-id", "merge-run", "--candidates", "c2"]) == 0
+
+    traj = load_test_trajectory(tmp_path / "runs" / "merge-run")
+    assert [pt.dev_candidate_id for pt in traj.points] == ["baseline-v0", "c1", "c2", "c3"]
+    assert [pt.order for pt in traj.points] == [0, 1, 2, 3]
+    assert traj.test_eval_spend_usd == pytest.approx(0.40, abs=1e-6)
+    assert len(merge_trajectory_points(traj.points, [])) == 4

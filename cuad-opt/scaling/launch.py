@@ -38,7 +38,6 @@ def resolve_spec_and_task(
     mode: str = "no_llm_accuracy",
     spec_arg: str | None = None,
     task_dir_arg: str | None = None,
-    backend: str = "modal",
 ) -> tuple[Path, Path, bool]:
     """Resolve `(spec_path, task_dir, has_msgboard)` cleanly for N=1 vs N>=2 runs.
 
@@ -53,9 +52,6 @@ def resolve_spec_and_task(
         spec_path = raw_spec.resolve() if raw_spec.is_absolute() else (project_root / raw_spec).resolve()
     elif mode == "pareto":
         spec_path = (project_root / "spec.yaml").resolve()
-    elif backend == "local":
-        name = "spec-acc-n1-local.yaml" if agents == 1 else "spec-no-llm-local.yaml"
-        spec_path = (project_root / name).resolve()
     else:
         name = "spec-acc-n1.yaml" if agents == 1 else "spec-no-llm.yaml"
         spec_path = (project_root / name).resolve()
@@ -93,7 +89,6 @@ def validate_launch_limits(
     run_timeout_s: int,
     trial_hours: float,
     agent_max_turns: int,
-    backend: str = "modal",
 ) -> None:
     """Validate sweep limits locally before touching Modal, Msgboard, or Legion."""
     if agents < 1:
@@ -113,14 +108,13 @@ def validate_launch_limits(
             f"run_timeout_s ({run_timeout_s}s) must strictly exceed loop_until ({loop_until} = {until_s:.0f}s)"
         )
 
-    if backend == "modal":
-        total_sandbox_s = trial_hours * 3600.0 + DEFAULT_TURN_TIMEOUT_S + MODAL_SETUP_S
-        if total_sandbox_s >= MODAL_SANDBOX_MAX_S:
-            max_hours = (MODAL_SANDBOX_MAX_S - DEFAULT_TURN_TIMEOUT_S - MODAL_SETUP_S) / 3600.0
-            raise ValueError(
-                f"Modal caps sandboxes at 24h: trial_hours ({trial_hours:g}h) + turn_timeout + 10m setup "
-                f"= {total_sandbox_s:.0f}s >= 86400s (must be < {max_hours:.2f}h)"
-            )
+    total_sandbox_s = trial_hours * 3600.0 + DEFAULT_TURN_TIMEOUT_S + MODAL_SETUP_S
+    if total_sandbox_s >= MODAL_SANDBOX_MAX_S:
+        max_hours = (MODAL_SANDBOX_MAX_S - DEFAULT_TURN_TIMEOUT_S - MODAL_SETUP_S) / 3600.0
+        raise ValueError(
+            f"Modal caps sandboxes at 24h: trial_hours ({trial_hours:g}h) + turn_timeout + 10m setup "
+            f"= {total_sandbox_s:.0f}s >= 86400s (must be < {max_hours:.2f}h)"
+        )
 
 
 def _legion_run_dir_pattern(run_id: str) -> re.Pattern[str]:
@@ -161,9 +155,9 @@ def find_legion_run_dir(
         return None
 
     if before_dirs is not None:
-        fresh = [p for p in matches if p.name not in before_dirs]
-        if fresh:
-            matches = fresh
+        matches = [p for p in matches if p.name not in before_dirs]
+        if not matches:
+            return None
 
     matches.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
     return matches[0]

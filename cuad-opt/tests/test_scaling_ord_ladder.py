@@ -8,6 +8,7 @@ import json
 import math
 import subprocess
 import sys
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,11 +18,13 @@ import pytest
 from scaling.manifest import upsert_manifest_run
 from scaling.ord_ladder import (
     bootstrap_ord_comparison,
+    build_shared_log2_grid,
     compute_milestones,
     fit_ord_ols,
     synthesize_indep_bok_iid_exact,
     synthesize_indep_bok_without_replacement,
 )
+from scaling.report import render_report_markdown
 from scaling.schemas import (
     ManifestRunEntry,
     MissingRunArtifactError,
@@ -31,7 +34,7 @@ from scaling.schemas import (
     save_run_meta,
     save_test_trajectory,
 )
-from scaling.timeline import AlignedEvent, RunTimeline, TimelineIntegrity, TokenCounts
+from scaling.timeline import AlignedEvent, RunTimeline, TimelineIntegrity, TokenCounts, TurnSpendSegment
 
 
 def _synthetic_timeline(
@@ -45,7 +48,6 @@ def _synthetic_timeline(
     """Build an in-memory RunTimeline from `(tokens, wall_s, dev_f1, test_f1)` tuples."""
     meta = RunMeta(
         run_id=run_id,
-        backend="modal",
         agents=agents,
         seed=seed,
         mode="no_llm_accuracy",
@@ -205,13 +207,23 @@ def test_wor_vs_iid_separation_bootstrap_determinism_and_degeneracy() -> None:
     }
     res1 = bootstrap_ord_comparison(by_n, n_grid=12, n_boot=100, seed=42)
     res2 = bootstrap_ord_comparison(by_n, n_grid=12, n_boot=100, seed=42)
-    assert res1.to_dict() == res2.to_dict()
+    assert asdict(res1) == asdict(res2)
     assert res1.n_values_indep_wor == (1,)
     assert res1.indep_wor_fit.degenerate is True
     assert res1.n_values_indep_iid == (1, 4, 16)
     assert res1.indep_iid_fit.degenerate is False
     assert res1.lambda_swarm.estimate is not None
     assert res1.lambda_swarm.ci_low <= res1.lambda_swarm.estimate <= res1.lambda_swarm.ci_high
+    # WOR emits point-only BootstrapCI (no biased with-replacement CI); i.i.d. sensitivity has valid paired CIs.
+    assert res1.lambda_indep_wor.ci_low is None
+    assert res1.lambda_indep_wor.ci_high is None
+    assert res1.delta_lambda_wor.ci_low is None
+    assert res1.delta_lambda_wor.ci_high is None
+    assert res1.lambda_indep_iid_sensitivity.ci_low is not None
+    assert res1.lambda_indep_iid_sensitivity.ci_high is not None
+    assert res1.delta_lambda_iid_sensitivity.estimate is not None
+    assert res1.delta_lambda_iid_sensitivity.ci_low is not None
+    assert res1.delta_lambda_iid_sensitivity.ci_high is not None
 
     # Flat b=0 curves must produce clean degenerate counts without ZeroDivisionError/NaN.
     flat_by_n = {
@@ -221,7 +233,7 @@ def test_wor_vs_iid_separation_bootstrap_determinism_and_degeneracy() -> None:
     flat_res = bootstrap_ord_comparison(flat_by_n, n_grid=8, n_boot=20, seed=0)
     assert flat_res.swarm_fit.degenerate is True
     assert flat_res.degenerate_draws_swarm == 20
-    json.dumps(flat_res.to_dict(), allow_nan=False)
+    json.dumps(asdict(flat_res), allow_nan=False)
 
 
 def test_censored_milestones() -> None:
@@ -401,7 +413,6 @@ def _create_disk_sweep(root: Path) -> Path:
                 run_dir / "run_meta.json",
                 RunMeta(
                     run_id=run_id,
-                    backend="modal",
                     agents=n,
                     seed=seed,
                     mode="no_llm_accuracy",
@@ -489,3 +500,117 @@ def test_optional_figures_rendering_when_matplotlib_installed(tmp_path: Path) ->
         p = fig_dir / name
         assert p.is_file()
         assert p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_build_shared_log2_grid_resists_tiny_early_outlier() -> None:
+    outlier = _synthetic_timeline("out", 1, 1, [(0, 0, 0.5, 0.45), (1_000, 1, 0.51, 0.46), (20_000_000, 1000, 0.7, 0.65)], final_tokens=20_000_000)
+    normals = [
+        _synthetic_timeline(f"n-{i}", 1, i + 2, [(0, 0, 0.5, 0.45), (1_000_000, 100, 0.6, 0.55), (20_000_000, 1000, 0.7, 0.65)], final_tokens=20_000_000)
+        for i in range(5)
+    ]
+    grid = build_shared_log2_grid([outlier, *normals], x_attr="agent_total_tokens", n_grid=25)
+    assert grid[0] == pytest.approx(1_000_000.0)
+    assert grid[-1] == pytest.approx(20_000_000.0)
+
+
+def test_bok_wall_seconds_interpolates_via_turn_segments() -> None:
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    t0_s = t0.timestamp()
+    tl_base = _synthetic_timeline(
+        "seg-1",
+        1,
+        1,
+        [(0, 0, 0.5, 0.45), (1_000_000, 1000.0, 0.7, 0.65)],
+        final_tokens=1_000_000,
+    )
+    seg = TurnSpendSegment(
+        agent="a1",
+        model="m",
+        start_ts=t0_s,
+        end_ts=t0_s + 1000.0,
+        tokens=TokenCounts(input=1_000_000),
+        usd=0.10,
+        source="turn_total",
+    )
+    tl_with_seg = RunTimeline(
+        run_meta=tl_base.run_meta,
+        t0_ts=tl_base.t0_ts,
+        integrity=tl_base.integrity,
+        turn_segments=(seg,),
+        events=tl_base.events,
+        final_agent_tokens=1_000_000,
+        final_agent_usd=0.10,
+        final_world_usd=0.0,
+        final_total_usd=0.10,
+        final_wall_seconds=1000.0,
+    )
+    tl2 = RunTimeline(
+        run_meta=tl_base.run_meta.model_copy(update={"run_id": "seg-2", "seed": 2}),
+        t0_ts=tl_base.t0_ts,
+        integrity=tl_base.integrity,
+        turn_segments=(seg,),
+        events=tl_base.events,
+        final_agent_tokens=1_000_000,
+        final_agent_usd=0.10,
+        final_world_usd=0.0,
+        final_total_usd=0.10,
+        final_wall_seconds=1000.0,
+    )
+    # Query at T=1_000_000 for k=2 -> per_seed_budget = 500_000 -> halfway through the 1000s turn -> ~500s!
+    wor = synthesize_indep_bok_without_replacement([tl_with_seg, tl2], k=2, grid=[1_000_000.0])
+    iid = synthesize_indep_bok_iid_exact([tl_with_seg, tl2], k=2, grid=[1_000_000.0])
+    assert wor[0]["wall_seconds"] == pytest.approx(500.0, abs=1.0)
+    assert iid[0]["wall_seconds"] == pytest.approx(500.0, abs=1.0)
+
+
+def test_report_markdown_distinguishes_na_vs_censored_and_surfaces_iid_delta() -> None:
+    report = {
+        "sweep_id": "s1",
+        "model": "m",
+        "mode": "no_llm_accuracy",
+        "min_delta_f1": 0.005,
+        "target_budget_usd": 2.0,
+        "preflight_warnings": [],
+        "runs": [],
+        "ord_axes": {
+            ax: {
+                "lambda_swarm": {"estimate": 0.8, "ci_low": 0.7, "ci_high": 0.9},
+                "lambda_indep_wor": {"estimate": 0.6, "ci_low": None, "ci_high": None},
+                "delta_lambda_wor": {"estimate": 0.2, "ci_low": None, "ci_high": None},
+                "lambda_indep_iid_sensitivity": {"estimate": 0.55, "ci_low": 0.45, "ci_high": 0.65},
+                "delta_lambda_iid_sensitivity": {"estimate": 0.25, "ci_low": 0.10, "ci_high": 0.40},
+                "swarm_fit": {"r_squared": 0.98},
+            }
+            for ax in ("agent_total_tokens", "agent_usd", "total_usd")
+        },
+        "equal_budget_ladder": [],
+        "milestones": [
+            # N=1 censored -> N=4 reached (medians present) must show "n/a" for speedup/multiplier, NOT "censored"!
+            {
+                "milestone_f1": 0.70,
+                "agents": 1,
+                "reached_count": 0,
+                "total_seeds": 3,
+                "censored_median_wall_s": None,
+                "censored_median_x": None,
+                "wall_speedup_vs_n1": None,
+                "compute_multiplier_vs_n1": None,
+            },
+            {
+                "milestone_f1": 0.70,
+                "agents": 4,
+                "reached_count": 3,
+                "total_seeds": 3,
+                "censored_median_wall_s": 400.0,
+                "censored_median_x": 1_200_000.0,
+                "wall_speedup_vs_n1": None,
+                "compute_multiplier_vs_n1": None,
+            },
+        ],
+        "diagnostics_by_n": [],
+    }
+    md = render_report_markdown(report)
+    assert "Δλ i.i.d. (90% CI)" in md
+    assert "0.250 [0.100, 0.400]" in md
+    assert "| 0.70 | 1 | 0/3 | censored | censored | censored | censored |" in md
+    assert "| 0.70 | 4 | 3/3 | 400.0 | n/a | 1.20 | n/a |" in md

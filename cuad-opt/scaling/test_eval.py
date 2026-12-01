@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from scaling.schemas import TestTrajectory, TestTrajectoryPoint
+from scaling.schemas import TestTrajectory, TestTrajectoryPoint, is_baseline_candidate_id
 
 
 @dataclass(frozen=True)
@@ -28,8 +28,7 @@ class TrajectoryTarget:
 
 
 def _is_baseline_row(row: dict[str, Any]) -> bool:
-    cid = str(row.get("candidate_id") or "")
-    return cid == "baseline-v0" or cid.startswith("baseline-")
+    return is_baseline_candidate_id(str(row.get("candidate_id") or ""))
 
 
 def _chrono_key(row: dict[str, Any]) -> tuple[str, str]:
@@ -127,7 +126,7 @@ def partition_existing_tests(
     targets: Sequence[TrajectoryTarget],
     candidates: Sequence[dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[TrajectoryTarget]]:
-    """Split targets into already-cached `split == 'test'` rows and pending evaluations."""
+    """Split targets into valid cached `split == 'test'` rows (`error_count == 0`) and pending evaluations."""
     existing_test = {
         str(c["candidate_id"]): c for c in candidates if c.get("split") == "test"
     }
@@ -135,11 +134,42 @@ def partition_existing_tests(
     pending: list[TrajectoryTarget] = []
     for target in targets:
         hit = existing_test.get(target.test_candidate_id)
-        if hit is not None:
+        if hit is not None and _extract_error_count(hit) == 0:
             cached[target.dev_candidate_id] = hit
         else:
             pending.append(target)
     return cached, pending
+
+
+def find_errored_tests(
+    targets: Sequence[TrajectoryTarget],
+    candidates: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Return `{dev_candidate_id: test_row}` for targets with existing `split == 'test'` rows that errored."""
+    existing_test = {
+        str(c["candidate_id"]): c for c in candidates if c.get("split") == "test"
+    }
+    errored: dict[str, dict[str, Any]] = {}
+    for target in targets:
+        hit = existing_test.get(target.test_candidate_id)
+        if hit is not None and _extract_error_count(hit) > 0:
+            errored[target.dev_candidate_id] = hit
+    return errored
+
+
+def merge_trajectory_points(
+    existing_points: Sequence[TestTrajectoryPoint],
+    updated_points: Sequence[TestTrajectoryPoint],
+) -> list[TestTrajectoryPoint]:
+    """Merge `updated_points` into `existing_points` by `dev_candidate_id` and re-index chronologically."""
+    merged: dict[str, TestTrajectoryPoint] = {p.dev_candidate_id: p for p in existing_points}
+    for p in updated_points:
+        merged[p.dev_candidate_id] = p
+    ordered = sorted(
+        merged.values(),
+        key=lambda p: (0 if p.is_baseline else 1, p.dev_ts, p.dev_candidate_id),
+    )
+    return [p.model_copy(update={"order": idx}) for idx, p in enumerate(ordered)]
 
 
 def compute_budget_bump(

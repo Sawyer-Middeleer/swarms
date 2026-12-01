@@ -10,19 +10,23 @@ Computes:
 
 from __future__ import annotations
 
+import ast
+import io
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import tokenize
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from scaling.schemas import (
     SCHEMA_VERSION,
     assert_required_run_files,
+    is_baseline_candidate_id,
     load_json_object,
     load_run_meta,
 )
@@ -63,9 +67,6 @@ class CandidateLineageDetail:
     is_artifact_cross_agent: bool
     is_combined_cross_agent: bool
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
 class LineageMetrics:
@@ -81,23 +82,10 @@ class LineageMetrics:
     cross_agent_artifact_reuse_rate: float
     details: tuple[CandidateLineageDetail, ...]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "promoted_count": self.promoted_count,
-            "direct_handoff_rate": self.direct_handoff_rate,
-            "git_cross_agent_rate": self.git_cross_agent_rate,
-            "artifact_cross_agent_rate": self.artifact_cross_agent_rate,
-            "combined_cross_agent_rate": self.combined_cross_agent_rate,
-            "total_artifacts_trained": self.total_artifacts_trained,
-            "cross_agent_artifact_reuse_count": self.cross_agent_artifact_reuse_count,
-            "cross_agent_artifact_reuse_rate": self.cross_agent_artifact_reuse_rate,
-            "details": [d.to_dict() for d in self.details],
-        }
-
 
 @dataclass(frozen=True)
 class CommitDiffLines:
-    """Normalized Python diff additions/deletions and git tree hash for one dev candidate."""
+    """Normalized Python diff additions/deletions and git tree hash for one optimization candidate."""
 
     candidate_id: str
     parent_id: str
@@ -124,9 +112,6 @@ class CodeCyclingScopeMetrics:
     tree_revisit_count: int
     tree_revisit_rate: float
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
 class RunDiagnostics:
@@ -140,17 +125,6 @@ class RunDiagnostics:
     promoted_main_cycling: CodeCyclingScopeMetrics
     schema_version: int = SCHEMA_VERSION
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "run_id": self.run_id,
-            "agents": self.agents,
-            "seed": self.seed,
-            "lineage": self.lineage.to_dict(),
-            "causal_dag_cycling": self.causal_dag_cycling.to_dict(),
-            "promoted_main_cycling": self.promoted_main_cycling.to_dict(),
-        }
-
 
 def normalize_code_line(line: str) -> str | None:
     """Normalize a Python source line; return `None` for blank or pure-comment lines."""
@@ -160,19 +134,51 @@ def normalize_code_line(line: str) -> str | None:
     return stripped
 
 
+def _extract_python_string_literals(src: str) -> list[str]:
+    """Extract string literal values from Python source using AST (falling back to tokenize)."""
+    literals: list[str] = []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        fstring_mid = getattr(tokenize, "FSTRING_MIDDLE", None)
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                if tok.type == tokenize.STRING:
+                    try:
+                        val = ast.literal_eval(tok.string)
+                        if isinstance(val, str):
+                            literals.append(val)
+                    except (SyntaxError, ValueError):
+                        literals.append(tok.string)
+                elif fstring_mid is not None and tok.type == fstring_mid:
+                    literals.append(tok.string)
+        except (tokenize.TokenError, IndentationError):
+            pass
+        return literals
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            literals.append(node.value)
+    return literals
+
+
 def find_referenced_artifacts(
     python_sources: Mapping[str, str],
     artifact_names: Iterable[str],
 ) -> tuple[str, ...]:
-    """Find known `artifact_names` referenced in Python source texts using identifier boundaries."""
+    """Find known `artifact_names` referenced inside Python string literals using identifier boundaries."""
     names = sorted({str(n).strip() for n in artifact_names if str(n).strip()})
     if not names or not python_sources:
         return ()
-    combined_text = "\n".join(python_sources.values())
+    literals: list[str] = []
+    for src in python_sources.values():
+        literals.extend(_extract_python_string_literals(src))
+    if not literals:
+        return ()
     found: list[str] = []
     for name in names:
         pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])")
-        if pat.search(combined_text):
+        if any(pat.search(lit) for lit in literals):
             found.append(name)
     return tuple(found)
 
@@ -189,12 +195,17 @@ def compute_lineage_metrics(
     git_parent_sha_map: Mapping[str, str | None] | None = None,
 ) -> LineageMetrics:
     """Compute dual-channel cross-agent lineage metrics across promoted dev candidates."""
-    dev_cands = sorted(
-        (c for c in candidates if c.get("split") == "dev"),
+    opt_cands = sorted(
+        (c for c in candidates if c.get("split") != "test"),
         key=lambda c: (str(c.get("ts") or ""), str(c.get("candidate_id") or "")),
     )
-    by_cid = {str(c["candidate_id"]): c for c in dev_cands if c.get("candidate_id")}
-    by_sha = {str(c["commit_sha"]): c for c in dev_cands if c.get("commit_sha")}
+    by_cid = {str(c["candidate_id"]): c for c in opt_cands if c.get("candidate_id")}
+    by_sha: dict[str, Mapping[str, Any]] = {}
+    for c in opt_cands:
+        sha = str(c.get("commit_sha") or "")
+        if sha:
+            by_sha.setdefault(sha, c)
+
     art_author = {
         str(a["artifact_name"]): str(a.get("agent") or "")
         for a in artifacts
@@ -203,27 +214,46 @@ def compute_lineage_metrics(
 
     # Build chronological promoted list so parent_id == "main" resolves to latest prior promoted candidate.
     promoted_dev: list[Mapping[str, Any]] = []
-    for c in dev_cands:
+    for c in opt_cands:
+        if c.get("split") != "dev":
+            continue
         cid = str(c.get("candidate_id") or "")
-        if cid == "baseline-v0" or cid.startswith("baseline-") or not _is_coding_agent(str(c.get("agent") or "")):
+        if is_baseline_candidate_id(cid) or not _is_coding_agent(str(c.get("agent") or "")):
             continue
         if int(c.get("promoted", 0)) == 1:
             promoted_dev.append(c)
 
     def _resolve_parent_cand(cand: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        pid = str(cand.get("parent_id") or "")
+        if pid in by_cid and by_cid[pid] is not cand:
+            return by_cid[pid]
+
         sha = str(cand.get("commit_sha") or "")
+        if pid == "main":
+            cand_key = (str(cand.get("ts") or ""), str(cand.get("candidate_id") or ""))
+            prior = [
+                p
+                for p in promoted_dev
+                if (str(p.get("ts") or ""), str(p.get("candidate_id") or "")) < cand_key and p is not cand
+            ]
+            same_sha = [p for p in prior if str(p.get("commit_sha") or "") == sha]
+            if same_sha:
+                return same_sha[-1]
+            if git_parent_sha_map and sha in git_parent_sha_map:
+                p_sha = git_parent_sha_map[sha]
+                if p_sha:
+                    matched_promo = [p for p in prior if str(p.get("commit_sha") or "") == p_sha]
+                    if matched_promo:
+                        return matched_promo[-1]
+                    if p_sha in by_sha and by_sha[p_sha] is not cand:
+                        return by_sha[p_sha]
+            if prior:
+                return prior[-1]
+
         if git_parent_sha_map and sha in git_parent_sha_map:
             p_sha = git_parent_sha_map[sha]
             if p_sha and p_sha in by_sha and by_sha[p_sha] is not cand:
                 return by_sha[p_sha]
-        pid = str(cand.get("parent_id") or "")
-        if pid in by_cid and by_cid[pid] is not cand:
-            return by_cid[pid]
-        if pid == "main":
-            cand_ts = str(cand.get("ts") or "")
-            prior = [p for p in promoted_dev if str(p.get("ts") or "") < cand_ts and p is not cand]
-            if prior:
-                return prior[-1]
         return None
 
     details: list[CandidateLineageDetail] = []
@@ -303,34 +333,36 @@ def compute_lineage_metrics(
 
 def compute_causal_dag_cycling(
     commits: Sequence[CommitDiffLines],
-    parent_sha_map: Mapping[str, str | None],
+    parent_cid_map: Mapping[str, str | None],
+    tree_by_cid: Mapping[str, str],
 ) -> CodeCyclingScopeMetrics:
     """Compute EvoTrace line re-introduction strictly along causal `parent -> child` DAG chains."""
-    by_sha = {c.commit_sha: c for c in commits}
+    by_cid = {c.candidate_id: c for c in commits}
 
-    # Memoize (ancestor_deleted_lines, ancestor_trees) per commit_sha along parent_sha_map.
+    # Memoize (ancestor_deleted_lines, ancestor_trees) per candidate_id along parent_cid_map.
     anc_deleted_cache: dict[str, set[tuple[str, str]]] = {}
     anc_trees_cache: dict[str, set[str]] = {}
 
-    def _ancestors(sha: str, visiting: set[str]) -> tuple[set[tuple[str, str]], set[str]]:
-        if sha in anc_deleted_cache:
-            return anc_deleted_cache[sha], anc_trees_cache[sha]
-        p_sha = parent_sha_map.get(sha)
-        if not p_sha or p_sha in visiting:
-            anc_deleted_cache[sha] = set()
-            anc_trees_cache[sha] = set()
+    def _ancestors(cid: str, visiting: set[str]) -> tuple[set[tuple[str, str]], set[str]]:
+        if cid in anc_deleted_cache:
+            return anc_deleted_cache[cid], anc_trees_cache[cid]
+        p_cid = parent_cid_map.get(cid)
+        if not p_cid or p_cid in visiting:
+            anc_deleted_cache[cid] = set()
+            anc_trees_cache[cid] = set()
             return set(), set()
-        visiting.add(sha)
-        p_del, p_trees = _ancestors(p_sha, visiting)
+        visiting.add(cid)
+        p_del, p_trees = _ancestors(p_cid, visiting)
         deleted = set(p_del)
         trees = set(p_trees)
-        p_commit = by_sha.get(p_sha)
+        p_commit = by_cid.get(p_cid)
         if p_commit is not None:
             deleted.update(p_commit.deleted_lines)
-            if p_commit.tree_sha:
-                trees.add(p_commit.tree_sha)
-        anc_deleted_cache[sha] = deleted
-        anc_trees_cache[sha] = trees
+        p_tree = tree_by_cid.get(p_cid, "")
+        if p_tree:
+            trees.add(p_tree)
+        anc_deleted_cache[cid] = deleted
+        anc_trees_cache[cid] = trees
         return deleted, trees
 
     total_added = 0
@@ -340,14 +372,16 @@ def compute_causal_dag_cycling(
     tree_revisits = 0
 
     for c in commits:
-        anc_del, anc_trees = _ancestors(c.commit_sha, set())
+        anc_del, anc_trees = _ancestors(c.candidate_id, set())
         total_added += len(c.added_lines)
         total_deleted += len(c.deleted_lines)
         hits = sum(1 for item in c.added_lines if item in anc_del)
         reintroduced += hits
         if hits > 0:
             cycling_commits += 1
-        if c.tree_sha and c.tree_sha in anc_trees:
+        p_cid = parent_cid_map.get(c.candidate_id)
+        p_tree = tree_by_cid.get(p_cid, "") if p_cid else ""
+        if c.tree_sha and c.tree_sha != p_tree and c.tree_sha in anc_trees:
             tree_revisits += 1
 
     n = len(commits)
@@ -365,10 +399,15 @@ def compute_causal_dag_cycling(
     )
 
 
-def compute_linear_main_cycling(promoted_commits: Sequence[CommitDiffLines]) -> CodeCyclingScopeMetrics:
+def compute_linear_main_cycling(
+    promoted_commits: Sequence[CommitDiffLines],
+    *,
+    baseline_tree_sha: str | None = None,
+) -> CodeCyclingScopeMetrics:
     """Compute EvoTrace line re-introduction along the chronological promoted `main` sequence."""
     prev_deleted: set[tuple[str, str]] = set()
-    seen_trees: set[str] = set()
+    seen_trees: set[str] = {baseline_tree_sha} if baseline_tree_sha else set()
+    prev_tree = baseline_tree_sha or ""
 
     total_added = 0
     total_deleted = 0
@@ -383,11 +422,12 @@ def compute_linear_main_cycling(promoted_commits: Sequence[CommitDiffLines]) -> 
         reintroduced += hits
         if hits > 0:
             cycling_commits += 1
-        if c.tree_sha and c.tree_sha in seen_trees:
+        if c.tree_sha and c.tree_sha != prev_tree and c.tree_sha in seen_trees:
             tree_revisits += 1
         prev_deleted.update(c.deleted_lines)
         if c.tree_sha:
             seen_trees.add(c.tree_sha)
+            prev_tree = c.tree_sha
 
     n = len(promoted_commits)
     return CodeCyclingScopeMetrics(
@@ -407,23 +447,37 @@ def compute_linear_main_cycling(promoted_commits: Sequence[CommitDiffLines]) -> 
 def _parse_unified_diff_lines(diff_text: str) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     added: list[tuple[str, str]] = []
     deleted: list[tuple[str, str]] = []
-    cur_file = ""
+    src_file = ""
+    dst_file = ""
     for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            src_file = ""
+            dst_file = ""
+            continue
+        if raw.startswith("--- a/"):
+            src_file = raw[6:].strip()
+            continue
+        if raw.startswith("--- "):
+            src_file = ""
+            continue
         if raw.startswith("+++ b/"):
-            cur_file = raw[6:].strip()
+            dst_file = raw[6:].strip()
             continue
-        if raw.startswith("+++ ") or raw.startswith("--- ") or raw.startswith("@@ "):
+        if raw.startswith("+++ "):
+            dst_file = ""
             continue
-        if not cur_file.endswith(".py"):
+        if raw.startswith(("@@ ", "index ", "old mode ", "new mode ", "deleted file mode ", "new file mode ", "\\ ")):
             continue
         if raw.startswith("+"):
-            norm = normalize_code_line(raw[1:])
-            if norm is not None:
-                added.append((cur_file, norm))
+            if dst_file.endswith(".py"):
+                norm = normalize_code_line(raw[1:])
+                if norm is not None:
+                    added.append((dst_file, norm))
         elif raw.startswith("-"):
-            norm = normalize_code_line(raw[1:])
-            if norm is not None:
-                deleted.append((cur_file, norm))
+            if src_file.endswith(".py"):
+                norm = normalize_code_line(raw[1:])
+                if norm is not None:
+                    deleted.append((src_file, norm))
     return tuple(added), tuple(deleted)
 
 
@@ -443,10 +497,18 @@ def _git(repo_dir: Path, *args: str) -> str:
 
 def extract_bundle_facts(
     bundle_path: Path,
-    dev_candidates: Sequence[Mapping[str, Any]],
+    opt_candidates: Sequence[Mapping[str, Any]],
     artifact_names: Sequence[str],
-) -> tuple[list[CommitDiffLines], dict[str, str | None], dict[str, tuple[str, ...]]]:
-    """Unpack `pipeline.bundle` read-only and extract per-commit diffs, parents, trees, and artifact refs."""
+) -> tuple[
+    list[CommitDiffLines],
+    list[CommitDiffLines],
+    dict[str, str | None],
+    dict[str, str | None],
+    dict[str, str],
+    str | None,
+    dict[str, tuple[str, ...]],
+]:
+    """Unpack `pipeline.bundle` read-only and extract causal-DAG diffs, promoted-main diffs, trees, and artifact refs."""
     bundle_path = Path(bundle_path)
     tmp_dir = Path(tempfile.mkdtemp(prefix="cuad-diag-"))
     try:
@@ -460,58 +522,164 @@ def extract_bundle_facts(
         if proc.returncode != 0:
             raise RuntimeError(f"Failed to clone pipeline.bundle ({bundle_path}): {proc.stderr.strip()}")
 
-        commits: list[CommitDiffLines] = []
+        cand_by_id: dict[str, Mapping[str, Any]] = {}
+        first_cid_by_sha: dict[str, str] = {}
         parent_sha_map: dict[str, str | None] = {}
+        tree_by_cid: dict[str, str] = {}
         artifact_refs_by_sha: dict[str, tuple[str, ...]] = {}
+        ordered_cids: list[str] = []
 
-        for cand in dev_candidates:
+        for cand in opt_candidates:
             cid = str(cand.get("candidate_id") or "")
             sha = str(cand.get("commit_sha") or "")
-            if not sha:
+            if not cid or not sha:
                 continue
-            # Check commit exists in bundle.
             rev_parents = _git(bare, "rev-list", "--parents", "-n", "1", sha).strip().split()
             if not rev_parents:
                 continue
             parent_sha = rev_parents[1] if len(rev_parents) >= 2 else None
             parent_sha_map[sha] = parent_sha
-            tree_sha = _git(bare, "rev-parse", f"{sha}^{{tree}}").strip()
+            tree_by_cid[cid] = _git(bare, "rev-parse", f"{sha}^{{tree}}").strip()
+            cand_by_id[cid] = cand
+            first_cid_by_sha.setdefault(sha, cid)
+            ordered_cids.append(cid)
 
-            # Read Python sources at commit to detect referenced trained artifacts.
-            if artifact_names:
-                py_files = [
-                    line.strip()
-                    for line in _git(bare, "ls-tree", "-r", "--name-only", sha).splitlines()
-                    if line.strip().endswith(".py")
-                ]
-                sources = {fp: _git(bare, "show", f"{sha}:{fp}") for fp in py_files}
-                artifact_refs_by_sha[sha] = find_referenced_artifacts(sources, artifact_names)
+            if sha not in artifact_refs_by_sha:
+                if artifact_names:
+                    py_files = [
+                        line.strip()
+                        for line in _git(bare, "ls-tree", "-r", "--name-only", sha).splitlines()
+                        if line.strip().endswith(".py")
+                    ]
+                    sources = {fp: _git(bare, "show", f"{sha}:{fp}") for fp in py_files}
+                    artifact_refs_by_sha[sha] = find_referenced_artifacts(sources, artifact_names)
+                else:
+                    artifact_refs_by_sha[sha] = ()
+
+        baseline_cid: str | None = None
+        baseline_sha: str | None = None
+        baseline_tree_sha: str | None = None
+        for cid in ordered_cids:
+            if is_baseline_candidate_id(cid):
+                baseline_cid = cid
+                baseline_sha = str(cand_by_id[cid].get("commit_sha") or "")
+                baseline_tree_sha = tree_by_cid.get(cid) or None
+                break
+
+        commits: list[CommitDiffLines] = []
+        parent_cid_map: dict[str, str | None] = {}
+        promoted_dev_cands: list[Mapping[str, Any]] = []
+
+        def _diff_commits(base_sha: str | None, head_sha: str) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+            if not base_sha or base_sha == head_sha:
+                return (), ()
+            diff_text = _git(
+                bare,
+                "diff",
+                "--unified=0",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--no-renames",
+                base_sha,
+                head_sha,
+                "--",
+                "*.py",
+            )
+            return _parse_unified_diff_lines(diff_text)
+
+        for cid in ordered_cids:
+            cand = cand_by_id[cid]
+            sha = str(cand.get("commit_sha") or "")
+            pid = str(cand.get("parent_id") or "")
+
+            parent_cid: str | None = None
+            if pid in cand_by_id and pid != cid:
+                parent_cid = pid
+            elif pid == "main":
+                same_sha_promo = [p for p in promoted_dev_cands if str(p.get("commit_sha") or "") == sha]
+                if same_sha_promo:
+                    parent_cid = str(same_sha_promo[-1]["candidate_id"])
+                else:
+                    g_parent = parent_sha_map.get(sha)
+                    if g_parent:
+                        matched_promo = [p for p in promoted_dev_cands if str(p.get("commit_sha") or "") == g_parent]
+                        if matched_promo:
+                            parent_cid = str(matched_promo[-1]["candidate_id"])
+                        else:
+                            cand_hit = first_cid_by_sha.get(g_parent)
+                            if cand_hit and cand_hit != cid:
+                                parent_cid = cand_hit
+                    if parent_cid is None and promoted_dev_cands:
+                        parent_cid = str(promoted_dev_cands[-1]["candidate_id"])
+                    elif parent_cid is None and baseline_cid and baseline_cid != cid:
+                        parent_cid = baseline_cid
             else:
-                artifact_refs_by_sha[sha] = ()
+                g_parent = parent_sha_map.get(sha)
+                if g_parent:
+                    cand_hit = first_cid_by_sha.get(g_parent)
+                    if cand_hit and cand_hit != cid:
+                        parent_cid = cand_hit
+            parent_cid_map[cid] = parent_cid
 
-            # Skip baseline anchor itself for diff-based cycling stats, though its tree/parent are recorded above.
-            if cid == "baseline-v0" or cid.startswith("baseline-") or not _is_coding_agent(str(cand.get("agent") or "")):
+            is_dev_promoted = (
+                cand.get("split") == "dev"
+                and int(cand.get("promoted", 0) or 0) == 1
+                and not is_baseline_candidate_id(cid)
+                and _is_coding_agent(str(cand.get("agent") or ""))
+            )
+            if is_dev_promoted:
+                promoted_dev_cands.append(cand)
+
+            if is_baseline_candidate_id(cid) or not _is_coding_agent(str(cand.get("agent") or "")):
                 continue
 
-            if parent_sha:
-                diff_text = _git(bare, "diff", "--unified=0", "--no-ext-diff", parent_sha, sha, "--", "*.py")
-                added, deleted = _parse_unified_diff_lines(diff_text)
-            else:
-                added, deleted = (), ()
+            base_sha = str(cand_by_id[parent_cid]["commit_sha"]) if parent_cid else parent_sha_map.get(sha)
+            added, deleted = _diff_commits(base_sha, sha)
 
             commits.append(
                 CommitDiffLines(
                     candidate_id=cid,
-                    parent_id=str(cand.get("parent_id") or ""),
+                    parent_id=pid,
                     commit_sha=sha,
-                    tree_sha=tree_sha,
+                    tree_sha=tree_by_cid.get(cid, ""),
                     agent=str(cand.get("agent") or ""),
-                    promoted=bool(int(cand.get("promoted", 0)) == 1),
+                    promoted=is_dev_promoted,
                     added_lines=added,
                     deleted_lines=deleted,
                 )
             )
-        return commits, parent_sha_map, artifact_refs_by_sha
+
+        promoted_main_commits: list[CommitDiffLines] = []
+        prev_main_sha = baseline_sha
+        for cand in promoted_dev_cands:
+            cid = str(cand["candidate_id"])
+            sha = str(cand.get("commit_sha") or "")
+            base_sha = prev_main_sha if prev_main_sha else parent_sha_map.get(sha)
+            added, deleted = _diff_commits(base_sha, sha)
+            promoted_main_commits.append(
+                CommitDiffLines(
+                    candidate_id=cid,
+                    parent_id=str(cand.get("parent_id") or ""),
+                    commit_sha=sha,
+                    tree_sha=tree_by_cid.get(cid, ""),
+                    agent=str(cand.get("agent") or ""),
+                    promoted=True,
+                    added_lines=added,
+                    deleted_lines=deleted,
+                )
+            )
+            prev_main_sha = sha
+
+        return (
+            commits,
+            promoted_main_commits,
+            parent_sha_map,
+            parent_cid_map,
+            tree_by_cid,
+            baseline_tree_sha,
+            artifact_refs_by_sha,
+        )
     finally:
         _rmtree_force(tmp_dir)
 
@@ -526,15 +694,23 @@ def analyze_run_diagnostics(run_dir: Path) -> RunDiagnostics:
 
     candidates = list(export_doc.get("candidates") or [])
     artifacts = list(export_doc.get("artifacts") or [])
-    dev_cands = sorted(
-        (c for c in candidates if c.get("split") == "dev"),
+    opt_cands = sorted(
+        (c for c in candidates if c.get("split") != "test"),
         key=lambda c: (str(c.get("ts") or ""), str(c.get("candidate_id") or "")),
     )
     artifact_names = [str(a["artifact_name"]) for a in artifacts if a.get("artifact_name")]
 
-    commits, parent_sha_map, artifact_refs_by_sha = extract_bundle_facts(
+    (
+        commits,
+        promoted_main_commits,
+        parent_sha_map,
+        parent_cid_map,
+        tree_by_cid,
+        baseline_tree_sha,
+        artifact_refs_by_sha,
+    ) = extract_bundle_facts(
         run_dir / "pipeline.bundle",
-        dev_cands,
+        opt_cands,
         artifact_names,
     )
 
@@ -544,9 +720,11 @@ def analyze_run_diagnostics(run_dir: Path) -> RunDiagnostics:
         artifact_refs_by_sha,
         git_parent_sha_map=parent_sha_map,
     )
-    causal_dag = compute_causal_dag_cycling(commits, parent_sha_map)
-    promoted_commits = [c for c in commits if c.promoted]
-    linear_main = compute_linear_main_cycling(promoted_commits)
+    causal_dag = compute_causal_dag_cycling(commits, parent_cid_map, tree_by_cid)
+    linear_main = compute_linear_main_cycling(
+        promoted_main_commits,
+        baseline_tree_sha=baseline_tree_sha,
+    )
 
     return RunDiagnostics(
         run_id=meta.run_id,

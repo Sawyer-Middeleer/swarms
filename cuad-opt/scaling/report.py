@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -32,14 +33,12 @@ def analyze_sweep(
     diagnostics_by_n: dict[int, list[RunDiagnostics]] = defaultdict(list)
     per_run_rows: list[dict[str, Any]] = []
     preflight_warnings: list[str] = []
-    backends_seen: set[str] = set()
 
     for _, run_dir, meta in validated:
         tl = build_run_timeline(run_dir, strict_checksum=strict_checksum)
         diag = analyze_run_diagnostics(run_dir)
         timelines_by_n[meta.agents].append(tl)
         diagnostics_by_n[meta.agents].append(diag)
-        backends_seen.add(meta.backend)
 
         final_ev = tl.events[-1]
         if meta.stop_reason != "budget":
@@ -57,13 +56,15 @@ def analyze_sweep(
             preflight_warnings.append(f"{meta.run_id}: Legion token/USD checksum mismatch")
         if tl.integrity.clock_skew_warning:
             preflight_warnings.append(f"{meta.run_id}: clock skew ({tl.integrity.clock_skew_warning})")
+        for w in tl.integrity.warnings:
+            if "missing from test_trajectory.json" in w or "error_count=" in w:
+                preflight_warnings.append(f"{meta.run_id}: {w}")
 
         per_run_rows.append(
             {
                 "run_id": meta.run_id,
                 "agents": meta.agents,
                 "seed": meta.seed,
-                "backend": meta.backend,
                 "stop_reason": meta.stop_reason,
                 "budget_stop": meta.budget_stop,
                 "budget_usd": meta.budget_usd,
@@ -90,12 +91,6 @@ def analyze_sweep(
                 "causal_dag_cycling_rate": diag.causal_dag_cycling.line_reintroduction_rate,
                 "promoted_main_cycling_rate": diag.promoted_main_cycling.line_reintroduction_rate,
             }
-        )
-
-    if len(backends_seen) > 1:
-        preflight_warnings.append(
-            f"Mixed execution backends in sweep ({sorted(backends_seen)}): "
-            "wall-clock speedup comparisons across local and modal runs are confounded."
         )
 
     ord_tokens = bootstrap_ord_comparison(
@@ -176,12 +171,12 @@ def analyze_sweep(
         "preflight_warnings": preflight_warnings,
         "runs": per_run_rows,
         "ord_axes": {
-            "agent_total_tokens": ord_tokens.to_dict(),
-            "agent_usd": ord_agent_usd.to_dict(),
-            "total_usd": ord_total_usd.to_dict(),
+            "agent_total_tokens": asdict(ord_tokens),
+            "agent_usd": asdict(ord_agent_usd),
+            "total_usd": asdict(ord_total_usd),
         },
         "equal_budget_ladder": equal_budget_rows,
-        "milestones": [m.to_dict() for m in milestone_rows],
+        "milestones": [asdict(m) for m in milestone_rows],
         "diagnostics_by_n": diagnostics_by_n_summary,
     }
 
@@ -223,13 +218,13 @@ def render_report_markdown(report: dict[str, Any]) -> str:
         [
             "## 1. Run Integrity & Stop-Reason Audit",
             "",
-            "| Run ID | N | Seed | Backend | Stop | Agent $ | Overshoot | Tokens (M) | Cache % | World $ | Final Dev F1 | Main Test F1 | Checksum |",
-            "|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
+            "| Run ID | N | Seed | Stop | Agent $ | Overshoot | Tokens (M) | Cache % | World $ | Final Dev F1 | Main Test F1 | Checksum |",
+            "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
     for r in report["runs"]:
         lines.append(
-            f"| `{r['run_id']}` | {r['agents']} | {r['seed']} | {r['backend']} | `{r['stop_reason']}` | "
+            f"| `{r['run_id']}` | {r['agents']} | {r['seed']} | `{r['stop_reason']}` | "
             f"${r['agent_usd']:.2f} | {r['overshoot_ratio']:.2f}x | {r['agent_total_tokens'] / 1e6:.2f} | "
             f"{r['cache_read_share'] * 100:.1f}% | ${r['world_usd']:.2f} | "
             f"{r['final_dev_f1']:.4f} | {r['final_main_test_f1']:.4f} | {'OK' if r['checksum_ok'] else 'FAIL'} |"
@@ -240,8 +235,8 @@ def render_report_markdown(report: dict[str, Any]) -> str:
         [
             "## 2. Toby Ord Scaling Exponent (90% Seed-Cluster Bootstrap CIs)",
             "",
-            "| Compute Axis | λ_swarm (90% CI) | λ_indep WOR (90% CI) | Δλ WOR (90% CI) | λ_indep i.i.d. Sens. | R² (Swarm) |",
-            "|---|---|---|---|---|---:|",
+            "| Compute Axis | λ_swarm (90% CI) | λ_indep WOR (point) | Δλ WOR (point) | λ_indep i.i.d. (90% CI) | Δλ i.i.d. (90% CI) | R² (Swarm) |",
+            "|---|---|---|---|---|---|---:|",
         ]
     )
     for axis_key in ("agent_total_tokens", "agent_usd", "total_usd"):
@@ -249,6 +244,7 @@ def render_report_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{axis_key}` | {_fmt_ci(ax['lambda_swarm'])} | {_fmt_ci(ax['lambda_indep_wor'])} | "
             f"{_fmt_ci(ax['delta_lambda_wor'])} | {_fmt_ci(ax['lambda_indep_iid_sensitivity'])} | "
+            f"{_fmt_ci(ax['delta_lambda_iid_sensitivity'])} | "
             f"{_fmt(ax['swarm_fit']['r_squared'], '.3f')} |"
         )
     lines.append("")
@@ -285,8 +281,16 @@ def render_report_markdown(report: dict[str, Any]) -> str:
     for m in report["milestones"]:
         med_w = f"{m['censored_median_wall_s']:.1f}" if m["censored_median_wall_s"] is not None else "censored"
         med_t = f"{m['censored_median_x'] / 1e6:.2f}" if m["censored_median_x"] is not None else "censored"
-        sp = f"{m['wall_speedup_vs_n1']:.2f}x" if m["wall_speedup_vs_n1"] is not None else "censored"
-        cm = f"{m['compute_multiplier_vs_n1']:.2f}x" if m["compute_multiplier_vs_n1"] is not None else "censored"
+        sp = (
+            f"{m['wall_speedup_vs_n1']:.2f}x"
+            if m["wall_speedup_vs_n1"] is not None
+            else ("censored" if m["censored_median_wall_s"] is None else "n/a")
+        )
+        cm = (
+            f"{m['compute_multiplier_vs_n1']:.2f}x"
+            if m["compute_multiplier_vs_n1"] is not None
+            else ("censored" if m["censored_median_x"] is None else "n/a")
+        )
         lines.append(
             f"| {m['milestone_f1']:.2f} | {m['agents']} | {m['reached_count']}/{m['total_seeds']} | "
             f"{med_w} | {sp} | {med_t} | {cm} |"

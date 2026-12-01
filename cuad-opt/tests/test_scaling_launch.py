@@ -19,6 +19,7 @@ import yaml
 
 from scaling.launch import (
     archive_legion_bundle,
+    find_legion_run_dir,
     parse_duration_seconds,
     resolve_spec_and_task,
     snapshot_legion_dirs,
@@ -222,7 +223,6 @@ def test_archive_legion_bundle_prevents_n1_vs_n10_prefix_collision(tmp_path: Pat
 
 def test_run_py_n1_skips_msgboard_copies_legion_events_and_updates_manifest(tmp_path: Path, monkeypatch) -> None:
     run_mod = importlib.import_module("scripts.run")
-    from scripts import run_baseline
 
     fake_proj = tmp_path / "cuad_proj"
     (fake_proj / "task" / "agent-acc-n1" / "environment").mkdir(parents=True)
@@ -234,8 +234,8 @@ def test_run_py_n1_skips_msgboard_copies_legion_events_and_updates_manifest(tmp_
     monkeypatch.setattr(run_mod, "PROJECT_ROOT", fake_proj)
     monkeypatch.setattr(
         run_mod,
-        "_load_env",
-        lambda: {
+        "load_env",
+        lambda root=None: {
             "OPENROUTER_API_KEY": "or-test",
             "CUAD_WORLD_URL": "https://world.test",
             "LEGION_WORLD_TOKEN": "w-tok",
@@ -243,7 +243,7 @@ def test_run_py_n1_skips_msgboard_copies_legion_events_and_updates_manifest(tmp_
             # Deliberately omit MSGBOARD_URL and MSGBOARD_OPERATOR_TOKEN!
         },
     )
-    monkeypatch.setattr(run_baseline, "ensure_pipeline_bundle", lambda out_path, ref="HEAD": "abc123")
+    monkeypatch.setattr(run_mod, "ensure_pipeline_bundle", lambda out_path, ref="HEAD": "abc123")
 
     def fake_subprocess(cmd, cwd=None, env=None, check=False):
         assert env["TRIAL_HOURS"] == "16.0"
@@ -283,6 +283,8 @@ def test_run_py_n1_skips_msgboard_copies_legion_events_and_updates_manifest(tmp_
         if url.startswith("https://world.test/_admin/reset"):
             seen_reset_params.update(dict(request.url.params))
             return httpx.Response(200, json={"ok": True})
+        if url == "https://world.test/_admin/eval_split":
+            return httpx.Response(200, json={"ok": True, "result": {"candidate_id": "baseline-v0", "combined_f1": 0.5}})
         if url == "https://world.test/_admin/export":
             return httpx.Response(200, content=export_bytes)
         raise AssertionError(f"Unexpected HTTP call: {request.method} {url}")
@@ -335,8 +337,8 @@ def test_archive_run_guards_active_run_id_and_copies_legion_events(tmp_path: Pat
     monkeypatch.setattr(arch_mod, "PROJECT_ROOT", fake_proj)
     monkeypatch.setattr(
         arch_mod,
-        "_load_env",
-        lambda: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
+        "load_env",
+        lambda root=None: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
     )
     monkeypatch.setattr(arch_mod.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
 
@@ -380,12 +382,12 @@ def test_archive_run_guards_active_run_id_and_copies_legion_events(tmp_path: Pat
 
 def test_manifest_upsert_and_validate_runs(tmp_path: Path) -> None:
     manifest_path = tmp_path / "scaling_manifest.json"
-    upsert_manifest_run(manifest_path, ManifestRunEntry("r-n1-s1", 1, 1))
+    upsert_manifest_run(manifest_path, ManifestRunEntry(run_id="r-n1-s1", agents=1, seed=1))
     # Idempotent update of same run_id succeeds.
-    upsert_manifest_run(manifest_path, ManifestRunEntry("r-n1-s1", 1, 1, notes="clean"))
+    upsert_manifest_run(manifest_path, ManifestRunEntry(run_id="r-n1-s1", agents=1, seed=1, notes="clean"))
     # Conflicting (agents, seed) under a different run_id fails.
     with pytest.raises(ScalingSchemaError, match="already owned"):
-        upsert_manifest_run(manifest_path, ManifestRunEntry("r-n1-s1-dup", 1, 1))
+        upsert_manifest_run(manifest_path, ManifestRunEntry(run_id="r-n1-s1-dup", agents=1, seed=1))
 
     run_dir = tmp_path / "runs" / "r-n1-s1"
     run_dir.mkdir(parents=True)
@@ -399,3 +401,71 @@ def test_manifest_upsert_and_validate_runs(tmp_path: Path) -> None:
     assert len(validated) == 1
     assert validated[0][2].run_id == "r-n1-s1"
     assert snapshot_legion_dirs(tmp_path / ".legion") == set()
+
+
+def test_archive_run_filters_post_run_test_spend_ledger_rows(tmp_path: Path, monkeypatch) -> None:
+    arch_mod = importlib.import_module("scripts.archive_run")
+    from tests.test_scaling_schemas import _sample_run_meta
+
+    fake_proj = tmp_path / "cuad_proj"
+    run_dir = fake_proj / "runs" / "r-post-test"
+    run_dir.mkdir(parents=True)
+    save_run_meta(run_dir / "run_meta.json", _sample_run_meta("r-post-test", agents=1, seed=1))
+
+    monkeypatch.setattr(arch_mod, "PROJECT_ROOT", fake_proj)
+    monkeypatch.setattr(
+        arch_mod,
+        "load_env",
+        lambda root=None: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
+    )
+    monkeypatch.setattr(arch_mod.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
+
+    # budget.spent_usd includes $12.00 from post-run test-* rows (pushing spent >= $15.00 cap!),
+    # while optimization spend_ledger rows sum to only $3.50.
+    export_bytes = _make_export_tar_bytes(
+        {
+            "run_id": "r-post-test",
+            "mode": "no_llm_accuracy",
+            "min_delta_f1": 0.005,
+            "candidates": [
+                {"candidate_id": "c1", "split": "dev"},
+                {"candidate_id": "test-c1", "split": "test"},
+                {"candidate_id": "custom-test-row", "split": "test"},
+            ],
+            "spend_ledger": [
+                {"ts": "2026-12-01T12:10:00+00:00", "eval_id": "c1", "cost_usd": 3.50},
+                {"ts": "2026-12-01T13:10:00+00:00", "eval_id": "test-c1", "cost_usd": 6.00},
+                {"ts": "2026-12-01T13:15:00+00:00", "eval_id": "custom-test-row", "cost_usd": 6.00},
+            ],
+            "dev_leaderboard": [],
+            "test_leaderboard": [],
+            "artifacts": [],
+            "budget": {"spent_usd": 15.50, "budget_cap_usd": 15.0},
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://world.test/_admin/state":
+            return httpx.Response(200, json={"run_id": "r-post-test"})
+        if str(request.url) == "https://world.test/_admin/export":
+            return httpx.Response(200, content=export_bytes)
+        raise AssertionError(f"Unexpected call: {request.url}")
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.Client
+    monkeypatch.setattr(arch_mod.httpx, "Client", lambda **kw: orig_client(transport=transport, **kw))
+
+    assert arch_mod.main(["r-post-test"]) == 0
+    meta = load_run_meta(run_dir)
+    assert meta.world_spent_at_exit_usd == pytest.approx(3.50, abs=1e-6)
+    assert meta.world_budget_exhausted is False
+
+
+def test_find_legion_run_dir_does_not_fall_back_to_preexisting_dirs(tmp_path: Path) -> None:
+    legion_root = tmp_path / ".legion"
+    old_dir = legion_root / "cuad-n1-20261201-120000"
+    old_dir.mkdir(parents=True)
+    (old_dir / "run.json").write_text("{}", encoding="utf-8")
+
+    before = snapshot_legion_dirs(legion_root)
+    assert find_legion_run_dir(legion_root, "cuad-n1", before_dirs=before) is None

@@ -60,7 +60,6 @@ def _save_run_fixture(
         run_dir / "run_meta.json",
         RunMeta(
             run_id=run_id,
-            backend="modal",
             agents=agents,
             seed=1,
             mode="no_llm_accuracy",
@@ -204,3 +203,132 @@ def test_solo_n1_has_zero_cross_agent_lineage_and_hard_cutover_on_missing_bundle
     (run_dir / "pipeline.bundle").unlink()
     with pytest.raises(MissingRunArtifactError, match="pipeline.bundle"):
         analyze_run_diagnostics(run_dir)
+
+
+def test_deleted_py_file_and_baseline_tree_revisit_and_noop_commits(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_edge"
+    base_sha = _init_repo(repo)
+
+    # c1 adds helper.py and modifies extract.py
+    _git(repo, "checkout", "-B", "c1", base_sha)
+    (repo / "helper.py").write_text("def help_fn():\n    return 77\n", encoding="utf-8")
+    (repo / "extract.py").write_text("def extract():\n    return 10\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "c1")
+    c1 = _git(repo, "rev-parse", "HEAD")
+
+    # c2 deletes helper.py AND reverts extract.py back to baseline-v0 -> tree_sha matches baseline-v0!
+    _git(repo, "checkout", "-B", "c2", c1)
+    (repo / "helper.py").unlink()
+    (repo / "extract.py").write_text("def extract():\n    x = 1\n    y = 2\n    return x + y\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "c2-revert")
+    c2 = _git(repo, "rev-parse", "HEAD")
+
+    # c3 (a2) builds on a no-op candidate c2_noop (which reuses c2's commit_sha with parent_id="c2") and re-adds helper.py!
+    _git(repo, "checkout", "-B", "c3", c2)
+    (repo / "helper.py").write_text("def help_fn():\n    return 77\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "c3-readd")
+    c3 = _git(repo, "rev-parse", "HEAD")
+
+    run_dir = tmp_path / "run_edge"
+    _save_run_fixture(
+        run_dir,
+        repo,
+        run_id="run_edge",
+        agents=2,
+        candidates=[
+            {"candidate_id": "baseline-v0", "ts": "2026-12-01T12:00:00+00:00", "agent": "baseline", "parent_id": "main", "split": "dev", "commit_sha": base_sha, "promoted": 0},
+            {"candidate_id": "c1", "ts": "2026-12-01T12:01:00+00:00", "agent": "a1", "parent_id": "baseline-v0", "split": "dev", "commit_sha": c1, "promoted": 1},
+            {"candidate_id": "c2", "ts": "2026-12-01T12:02:00+00:00", "agent": "a1", "parent_id": "c1", "split": "dev", "commit_sha": c2, "promoted": 1},
+            {"candidate_id": "c2-noop", "ts": "2026-12-01T12:03:00+00:00", "agent": "a3", "parent_id": "c2", "split": "dev", "commit_sha": c2, "promoted": 1},
+            {"candidate_id": "c3", "ts": "2026-12-01T12:04:00+00:00", "agent": "a2", "parent_id": "c2-noop", "split": "dev", "commit_sha": c3, "promoted": 1},
+        ],
+        artifacts=[],
+    )
+
+    diag = analyze_run_diagnostics(run_dir)
+    # c2 reverted cleanly to baseline-v0's tree -> 1 revisit; c2-noop has identical tree_sha to c2 -> NOT a second revisit!
+    assert diag.causal_dag_cycling.tree_revisit_count == 1
+    assert diag.promoted_main_cycling.tree_revisit_count == 1
+    # c3 re-introduced lines from deleted helper.py (def help_fn():, return 77)
+    assert diag.causal_dag_cycling.reintroduced_lines >= 2
+    assert diag.promoted_main_cycling.reintroduced_lines >= 2
+    # c3's causal parent is c2-noop (agent a3), preserving a3 in git_ancestor_agents!
+    c3_detail = next(d for d in diag.lineage.details if d.candidate_id == "c3")
+    assert "a3" in c3_detail.git_ancestor_agents
+
+
+def test_linear_promoted_main_diffs_vs_prev_main_and_smoke_parent_lineage(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_main"
+    base_sha = _init_repo(repo)
+
+    # Parallel promoted branches off baseline:
+    # c1 deletes `y = 2` (y = 20); c2 keeps `y = 2` (x = 10).
+    c1 = _commit_on(repo, base_sha, "c1", "def extract():\n    x = 1\n    y = 20\n    return x + y\n", "c1")
+    c2 = _commit_on(repo, base_sha, "c2", "def extract():\n    x = 10\n    y = 2\n    return x + y\n", "c2")
+
+    run_dir_par = tmp_path / "run_par_main"
+    _save_run_fixture(
+        run_dir_par,
+        repo,
+        run_id="run_par_main",
+        agents=2,
+        candidates=[
+            {"candidate_id": "baseline-v0", "ts": "2026-12-01T12:00:00+00:00", "agent": "baseline", "parent_id": "main", "split": "dev", "commit_sha": base_sha, "promoted": 0},
+            {"candidate_id": "c1", "ts": "2026-12-01T12:01:00+00:00", "agent": "a1", "parent_id": "baseline-v0", "split": "dev", "commit_sha": c1, "promoted": 1},
+            {"candidate_id": "c2", "ts": "2026-12-01T12:02:00+00:00", "agent": "a2", "parent_id": "baseline-v0", "split": "dev", "commit_sha": c2, "promoted": 1},
+        ],
+        artifacts=[],
+    )
+    diag_par = analyze_run_diagnostics(run_dir_par)
+    # In causal_dag: c1/c2 are disjoint branches off baseline -> 0 cycling.
+    assert diag_par.causal_dag_cycling.reintroduced_lines == 0
+    # In linear_promoted_main: c2 diffs vs c1 and re-adds `y = 2` (deleted by c1) -> 1 reintroduced line!
+    assert diag_par.promoted_main_cycling.reintroduced_lines >= 1
+
+    # Intermediate smoke parent s1 (a2) deletes `z = 9` -> d1 (a1, parent=s1) re-adds `z = 9`.
+    pre_s = _commit_on(repo, c2, "pre_s", "def extract():\n    x = 10\n    y = 2\n    z = 9\n    return x + y\n", "pre_s")
+    s1 = _commit_on(repo, pre_s, "s1", "def extract():\n    x = 10\n    y = 2\n    return x + y\n", "s1")
+    d1 = _commit_on(repo, s1, "d1", "def extract():\n    x = 10\n    y = 2\n    z = 9\n    return x + y\n", "d1")
+
+    run_dir = tmp_path / "run_smoke"
+    _save_run_fixture(
+        run_dir,
+        repo,
+        run_id="run_smoke",
+        agents=2,
+        candidates=[
+            {"candidate_id": "baseline-v0", "ts": "2026-12-01T12:00:00+00:00", "agent": "baseline", "parent_id": "main", "split": "dev", "commit_sha": base_sha, "promoted": 0},
+            {"candidate_id": "c2", "ts": "2026-12-01T12:01:00+00:00", "agent": "a2", "parent_id": "baseline-v0", "split": "dev", "commit_sha": c2, "promoted": 1},
+            {"candidate_id": "pre-s", "ts": "2026-12-01T12:02:00+00:00", "agent": "a2", "parent_id": "c2", "split": "smoke", "commit_sha": pre_s, "promoted": 0},
+            {"candidate_id": "s1", "ts": "2026-12-01T12:03:00+00:00", "agent": "a2", "parent_id": "pre-s", "split": "smoke", "commit_sha": s1, "promoted": 0},
+            {"candidate_id": "d1", "ts": "2026-12-01T12:04:00+00:00", "agent": "a1", "parent_id": "s1", "split": "dev", "commit_sha": d1, "promoted": 1},
+        ],
+        artifacts=[],
+    )
+
+    diag = analyze_run_diagnostics(run_dir)
+    # d1 re-adds `z = 9` deleted by smoke parent s1!
+    assert diag.causal_dag_cycling.reintroduced_lines == 1
+    # d1 inherits cross-agent handoff from smoke parent s1 (a2 -> a1)!
+    d1_detail = next(d for d in diag.lineage.details if d.candidate_id == "d1")
+    assert d1_detail.is_direct_handoff is True
+    assert "a2" in d1_detail.git_ancestor_agents
+
+
+def test_find_referenced_artifacts_ignores_comments_and_identifiers() -> None:
+    src = (
+        "# comment mentioning lgbm-v2 should be ignored\n"
+        "def lgbm_v2_loader():\n"
+        "    lgbm_v2 = 'unrelated'\n"
+        "    return lgbm_v2\n"
+    )
+    assert find_referenced_artifacts({"a.py": src}, ["lgbm-v2", "lgbm_v2"]) == ()
+
+    src_real = (
+        "MODEL_NAME = 'lgbm-v2'\n"
+        "PATH = f'models/lgbm-v3/weights.bin'\n"
+    )
+    assert find_referenced_artifacts({"a.py": src_real}, ["lgbm-v2", "lgbm-v3"]) == ("lgbm-v2", "lgbm-v3")

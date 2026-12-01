@@ -9,37 +9,35 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-LOCAL_ENV = PROJECT_ROOT / ".env.local"
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scaling.schemas import TestTrajectoryPoint, save_test_trajectory  # noqa: E402
+from scaling.schemas import (  # noqa: E402
+    ScalingSchemaError,
+    TestTrajectory,
+    TestTrajectoryPoint,
+    load_test_trajectory,
+    save_test_trajectory,
+)
 from scaling.test_eval import (  # noqa: E402
     build_test_trajectory,
     compute_budget_bump,
+    find_errored_tests,
     make_trajectory_point,
+    merge_trajectory_points,
     partition_existing_tests,
     select_trajectory_targets,
 )
-
-
-def _load_env() -> dict[str, str]:
-    merged = dict(os.environ)
-    if LOCAL_ENV.is_file():
-        for k, v in dotenv_values(LOCAL_ENV).items():
-            if v is not None and not merged.get(k):
-                merged[k] = v
-    return merged
+from scripts._common import load_env  # noqa: E402
 
 
 def _checkpoint_save(
@@ -49,15 +47,22 @@ def _checkpoint_save(
     mode: str,
     min_delta_f1: float,
     points_by_order: dict[int, TestTrajectoryPoint],
-) -> None:
+    existing_points: Sequence[TestTrajectoryPoint] = (),
+) -> TestTrajectory:
+    updated = [points_by_order[idx] for idx in sorted(points_by_order)]
+    if existing_points:
+        final_points = merge_trajectory_points(existing_points, updated)
+    else:
+        final_points = updated
     traj = build_test_trajectory(
         run_id=run_id,
         mode=mode,
         min_delta_f1=min_delta_f1,
-        points=list(points_by_order.values()),
+        points=final_points,
         evaluated_at=datetime.now(UTC).isoformat(),
     )
     save_test_trajectory(out_path, traj)
+    return traj
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -89,13 +94,18 @@ def main(argv: list[str] | None = None) -> int:
         help="World budget bump USD applied when remaining headroom drops below --headroom-usd",
     )
     parser.add_argument(
+        "--out",
+        default="",
+        help="Optional output path (default: runs/<run_id>/test_trajectory.json)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Show chronological target queue (cached vs pending) without calling eval_split",
     )
     args = parser.parse_args(argv)
 
-    env = _load_env()
+    env = load_env(PROJECT_ROOT, include_msgboard=False)
     for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
         if not env.get(req):
             print(f"Missing {req}.", file=sys.stderr)
@@ -136,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         cached_by_dev, pending_targets = partition_existing_tests(targets, candidates)
+        errored_by_dev = find_errored_tests(targets, candidates)
         order_by_dev_id = {t.dev_candidate_id: idx for idx, t in enumerate(targets)}
 
         print(
@@ -144,7 +155,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.dry_run:
             for idx, target in enumerate(targets):
-                status = "CACHED" if target.dev_candidate_id in cached_by_dev else "PENDING"
+                if target.dev_candidate_id in errored_by_dev:
+                    status = "ERRORED"
+                elif target.dev_candidate_id in cached_by_dev:
+                    status = "CACHED"
+                else:
+                    status = "PENDING"
                 flags = []
                 if target.is_baseline:
                     flags.append("baseline")
@@ -159,8 +175,39 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return 0
 
-        out_path = PROJECT_ROOT / "runs" / run_id / "test_trajectory.json"
+        if errored_by_dev:
+            errored_list = ", ".join(f"test-{cid}" for cid in sorted(errored_by_dev))
+            print(
+                f"Existing hidden-test row(s) in World have error_count > 0 ({errored_list}); "
+                "cannot trust cached score or re-evaluate under the same candidate_id without DB collision.",
+                file=sys.stderr,
+            )
+            return 1
+
+        if args.out.strip():
+            raw_out = Path(args.out.strip())
+            out_path = raw_out if raw_out.is_absolute() else (PROJECT_ROOT / raw_out).resolve()
+        else:
+            out_path = PROJECT_ROOT / "runs" / run_id / "test_trajectory.json"
+
+        existing_points: tuple[TestTrajectoryPoint, ...] = ()
+        if args.candidates and out_path.is_file():
+            try:
+                existing_traj = load_test_trajectory(out_path)
+            except (ScalingSchemaError, OSError) as exc:
+                print(f"Cannot merge --candidates into existing {out_path}: {exc}", file=sys.stderr)
+                return 2
+            if existing_traj.run_id != run_id:
+                print(
+                    f"Existing {out_path} belongs to run_id={existing_traj.run_id!r}, "
+                    f"not {run_id!r}. Aborting to avoid clobbering.",
+                    file=sys.stderr,
+                )
+                return 2
+            existing_points = existing_traj.points
+
         points_by_order: dict[int, TestTrajectoryPoint] = {}
+        last_saved: TestTrajectory | None = None
 
         for target in targets:
             if target.dev_candidate_id in cached_by_dev:
@@ -169,12 +216,13 @@ def main(argv: list[str] | None = None) -> int:
                 points_by_order[idx] = pt
 
         if points_by_order:
-            _checkpoint_save(
+            last_saved = _checkpoint_save(
                 out_path,
                 run_id=run_id,
                 mode=mode,
                 min_delta_f1=min_delta_f1,
                 points_by_order=points_by_order,
+                existing_points=existing_points,
             )
 
         budget_info = state.get("budget") if isinstance(state.get("budget"), dict) else {}
@@ -206,28 +254,40 @@ def main(argv: list[str] | None = None) -> int:
 
             idx = order_by_dev_id[target.dev_candidate_id]
             pt = make_trajectory_point(target, res, order=idx, cached=False)
+            if pt.error_count > 0:
+                print(
+                    f"Hidden-test eval for {target.dev_candidate_id} returned error_count={pt.error_count}; "
+                    "refusing to persist poisoned score to test_trajectory.json.",
+                    file=sys.stderr,
+                )
+                return 1
             points_by_order[idx] = pt
-            _checkpoint_save(
+            last_saved = _checkpoint_save(
                 out_path,
                 run_id=run_id,
                 mode=mode,
                 min_delta_f1=min_delta_f1,
                 points_by_order=points_by_order,
+                existing_points=existing_points,
             )
 
+    display_points = (
+        list(last_saved.points)
+        if last_saved is not None
+        else [points_by_order[idx] for idx in sorted(points_by_order)]
+    )
     print(
         f"\n{'#':>2s} {'Candidate':26s} {'DevF1':>7s} {'TestF1':>7s} {'Gap':>7s} "
         f"{'$/1k':>7s} {'Flags':18s} {'Cached'}"
     )
-    for idx in sorted(points_by_order):
-        pt = points_by_order[idx]
+    for pt in display_points:
         flags = ",".join(
             f
             for f, on in (("base", pt.is_baseline), ("promo", pt.is_promoted), ("best", pt.is_dev_best))
             if on
         )
         print(
-            f"{idx:2d} {pt.dev_candidate_id:26s} {pt.dev_combined_f1:7.4f} {pt.test_combined_f1:7.4f} "
+            f"{pt.order:2d} {pt.dev_candidate_id:26s} {pt.dev_combined_f1:7.4f} {pt.test_combined_f1:7.4f} "
             f"{(pt.test_combined_f1 - pt.dev_combined_f1):+7.4f} ${pt.test_usd_per_1k_docs:6.2f} "
             f"{flags:18s} {str(pt.cached)}"
         )

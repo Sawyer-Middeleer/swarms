@@ -9,35 +9,22 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import os
 import subprocess
 import sys
 import tarfile
-from dataclasses import replace
 from pathlib import Path
 
 import httpx
-from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-LOCAL_ENV = PROJECT_ROOT / ".env.local"
-MSGBOARD_ENV = PROJECT_ROOT.parent / "infra" / ".env.msgboard"
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scaling.launch import archive_legion_bundle  # noqa: E402
 from scaling.schemas import RunMeta, load_run_meta, save_run_meta  # noqa: E402
-
-
-def _load_env() -> dict[str, str]:
-    merged = dict(os.environ)
-    for p in (LOCAL_ENV, MSGBOARD_ENV):
-        if p.is_file():
-            for k, v in dotenv_values(p).items():
-                if v is not None and not merged.get(k):
-                    merged[k] = v
-    return merged
+from scaling.timeline import sum_opt_world_spend_usd  # noqa: E402
+from scripts._common import load_env  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true", help="Archive even if World active run_id differs")
     args = parser.parse_args(argv)
 
-    env = _load_env()
+    env = load_env(PROJECT_ROOT)
     for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
         if not env.get(req):
             print(f"Missing required env var {req}.", file=sys.stderr)
@@ -131,27 +118,33 @@ def main(argv: list[str] | None = None) -> int:
     exp = json.loads((run_dir / "export.json").read_text(encoding="utf-8"))
     if existing_meta is not None:
         budget_doc = exp.get("budget") if isinstance(exp.get("budget"), dict) else {}
-        world_spent = float(budget_doc.get("spent_usd", existing_meta.world_spent_at_exit_usd))
+        opt_spend = sum_opt_world_spend_usd(exp)
+        world_spent = (
+            opt_spend
+            if opt_spend is not None
+            else float(budget_doc.get("spent_usd", existing_meta.world_spent_at_exit_usd))
+        )
         world_cap = float(existing_meta.world_budget_usd)
-        updated = replace(
-            existing_meta,
-            mode=str(exp.get("mode") or existing_meta.mode),  # type: ignore[arg-type]
-            min_delta_f1=float(exp.get("min_delta_f1", existing_meta.min_delta_f1)),
-            stop_reason=(
-                str(legion_info["stop_reason"])
-                if legion_info["legion_run_dir"] is not None
-                else existing_meta.stop_reason
-            ),
-            budget_stop=(
-                legion_info["budget_stop"]
-                if legion_info["legion_run_dir"] is not None
-                else existing_meta.budget_stop
-            ),
-            legion_run_dir=legion_info["legion_run_dir"] or existing_meta.legion_run_dir,
-            started_at=str(legion_info["started_at"] or existing_meta.started_at),
-            ended_at=str(legion_info["ended_at"] or existing_meta.ended_at),
-            world_spent_at_exit_usd=round(world_spent, 6),
-            world_budget_exhausted=world_cap > 0 and world_spent >= world_cap - 1e-6,
+        updated = existing_meta.model_copy(
+            update={
+                "mode": str(exp.get("mode") or existing_meta.mode),
+                "min_delta_f1": float(exp.get("min_delta_f1", existing_meta.min_delta_f1)),
+                "stop_reason": (
+                    str(legion_info["stop_reason"])
+                    if legion_info["legion_run_dir"] is not None
+                    else existing_meta.stop_reason
+                ),
+                "budget_stop": (
+                    legion_info["budget_stop"]
+                    if legion_info["legion_run_dir"] is not None
+                    else existing_meta.budget_stop
+                ),
+                "legion_run_dir": legion_info["legion_run_dir"] or existing_meta.legion_run_dir,
+                "started_at": str(legion_info["started_at"] or existing_meta.started_at),
+                "ended_at": str(legion_info["ended_at"] or existing_meta.ended_at),
+                "world_spent_at_exit_usd": round(world_spent, 6),
+                "world_budget_exhausted": world_cap > 0 and world_spent >= world_cap - 1e-6,
+            }
         )
         save_run_meta(run_dir / "run_meta.json", updated)
 

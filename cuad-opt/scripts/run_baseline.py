@@ -9,71 +9,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
 import sys
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
-from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PIPELINE_DIR = PROJECT_ROOT / "pipeline"
-LOCAL_ENV = PROJECT_ROOT / ".env.local"
-MSGBOARD_ENV = PROJECT_ROOT.parent / "infra" / ".env.msgboard"
 TASK_BUNDLE = PROJECT_ROOT / "task" / "agent" / "environment" / "pipeline.bundle"
 
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-def _load_env() -> dict[str, str]:
-    merged = dict(os.environ)
-    for p in (LOCAL_ENV, MSGBOARD_ENV):
-        if p.is_file():
-            for k, v in dotenv_values(p).items():
-                if v is not None and not merged.get(k):
-                    merged[k] = v
-    return merged
-
-
-def ensure_pipeline_bundle(out_path: Path = TASK_BUNDLE, ref: str = "HEAD") -> str:
-    """Export a git bundle of `pipeline/` without creating a nested `.git` inside the workspace."""
-    out_path = Path(out_path).resolve()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if (PIPELINE_DIR / ".git").exists():
-        sha = subprocess.run(
-            ["git", "-C", str(PIPELINE_DIR), "rev-parse", ref],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        with tempfile.TemporaryDirectory(prefix="cuad-bundle-") as tmp:
-            bare = Path(tmp) / "pipeline.git"
-            subprocess.run(["git", "clone", "--bare", str(PIPELINE_DIR), str(bare)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(bare), "update-ref", "refs/heads/main", sha], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(bare), "symbolic-ref", "HEAD", "refs/heads/main"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(bare), "bundle", "create", str(out_path), "refs/heads/main"], check=True, capture_output=True)
-        return sha
-
-    import shutil
-
-    with tempfile.TemporaryDirectory(prefix="cuad-bundle-") as tmp:
-        work = Path(tmp) / "pipeline"
-        shutil.copytree(PIPELINE_DIR, work, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
-        subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(work), "config", "user.name", "cuad-opt"], check=True)
-        subprocess.run(["git", "-C", str(work), "config", "user.email", "ops@cuad-opt.local"], check=True)
-        subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(work), "commit", "-m", "v0 baseline"], check=True, capture_output=True)
-        sha = subprocess.run(
-            ["git", "-C", str(work), "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        subprocess.run(["git", "-C", str(work), "bundle", "create", str(out_path), "refs/heads/main"], check=True, capture_output=True)
-        return sha
+from scripts._common import ensure_pipeline_bundle, load_env, provision_world_bot  # noqa: E402
 
 
 def _print_result(label: str, res: dict[str, Any]) -> None:
@@ -94,46 +43,6 @@ def _print_result(label: str, res: dict[str, Any]) -> None:
         )
 
 
-def provision_world_bot(client: httpx.Client, msgboard_url: str, operator_token: str, channel_name: str = "experiments") -> dict[str, str]:
-    """Ensure `#experiments` exists and register a non-operator `world-bot` principal so its posts wake Legion agents."""
-    base = msgboard_url.rstrip("/")
-    op_headers = {"Authorization": f"Bearer {operator_token}"}
-    # Ensure channel exists (409 is fine if already present).
-    ch_resp = client.post(
-        f"{base}/v1/channels",
-        headers=op_headers,
-        json={"name": channel_name, "description": "Auto-posted Pareto winners and experiment logs", "private": False},
-    )
-    if ch_resp.status_code not in (200, 201, 409):
-        ch_resp.raise_for_status()
-    ch_list = client.get(f"{base}/v1/channels", headers=op_headers, params={"name": channel_name})
-    ch_list.raise_for_status()
-    channel_id = int(ch_list.json()["channels"][0]["id"])
-
-    inv = client.post(
-        f"{base}/v1/invites",
-        headers=op_headers,
-        json={
-            "kind": "agent",
-            "role": "member",
-            "identity_type": "agent",
-            "agent_name": "world-bot",
-            "channels": [channel_name],
-            "join_open_channels": True,
-        },
-    )
-    inv.raise_for_status()
-    code = inv.json()["code"]
-    joined = client.post(f"{base}/v1/join", json={"code": code, "display_name": "world-bot"})
-    joined.raise_for_status()
-    bot_token = joined.json()["token"]
-    return {
-        "X-Msgboard-Url": base,
-        "X-Msgboard-Bot-Token": bot_token,
-        "X-Msgboard-Channel-Id": str(channel_id),
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Seed cuad-opt World and run baseline anchor(s).")
     parser.add_argument("--run-id", default="", help="Optional run slug")
@@ -147,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--second-model", default="", help="Optional second reference model anchor")
     args = parser.parse_args(argv)
 
-    env = _load_env()
+    env = load_env(PROJECT_ROOT)
     for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
         if not env.get(req):
             print(f"Missing {req}. Run `uv run python scripts/setup_modal.py` first.", file=sys.stderr)
