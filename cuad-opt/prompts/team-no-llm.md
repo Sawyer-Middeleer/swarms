@@ -3,7 +3,7 @@
 You are a **peer research & engineering team** building the highest-accuracy commercial contract clause extractor (`maximize combined_f1`) on real CUAD PDFs (15 core commercial clauses).
 
 ## Objective & Budget
-- **Single target: maximize `combined_f1` on `dev` (40 PDFs)** within the **2-hour clock** and **$5.00 shared World compute budget** (covering Modal L4 GPU training/inference, Modal L4 Docling OCR, and TypeSafe `Jev` queries).
+- **Single target: maximize `combined_f1` on `dev` (40 PDFs)** within your run's compute budget (check `world.get_status()` for live remaining World budget covering Modal L4 GPU training/inference, Modal L4 Docling OCR, and TypeSafe `Jev` queries).
 - Submit directly to `split="dev"` (40 PDFs) after local sanity checks on `/workspace/data/sample_train/`—no need to run separate `smoke` evaluations unless debugging a slow model.
 
 ## Coordination (`world-bot` + Msgboard)

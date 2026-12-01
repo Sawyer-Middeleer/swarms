@@ -15,8 +15,9 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 
-from scripts import prepare_cuad, run_baseline
+from scripts import _common, prepare_cuad, run_baseline
 
 
 def _make_export_tar_bytes() -> bytes:
@@ -49,7 +50,7 @@ def test_cuad_run_imports_portably_uses_task_dir_bundle_and_follows_export_redir
     target_bundle.write_bytes(b"NO_LLM_TASK_BUNDLE")
 
     monkeypatch.setattr(run_mod, "PROJECT_ROOT", fake_project)
-    monkeypatch.setattr(run_mod, "_load_env", lambda: {
+    monkeypatch.setattr(run_mod, "load_env", lambda root=None: {
         "OPENROUTER_API_KEY": "or-test",
         "MSGBOARD_URL": "https://msgboard.test",
         "MSGBOARD_OPERATOR_TOKEN": "fbt_test",
@@ -57,21 +58,34 @@ def test_cuad_run_imports_portably_uses_task_dir_bundle_and_follows_export_redir
         "LEGION_WORLD_TOKEN": "w-tok",
         "LEGION_WORLD_ADMIN_TOKEN": "a-tok",
     })
-    monkeypatch.setattr(run_baseline, "ensure_pipeline_bundle", lambda out_path, ref="HEAD": "deadbeef")
+    monkeypatch.setattr(run_mod, "ensure_pipeline_bundle", lambda out_path, ref="HEAD": "deadbeef")
     monkeypatch.setattr(run_mod.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
 
     recorded: dict[str, Any] = {}
     export_bytes = _make_export_tar_bytes()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url).startswith("https://msgboard.test/_admin/reset"):
+        url = str(request.url)
+        if url.startswith("https://msgboard.test/_admin/reset"):
             return httpx.Response(200, json={"ok": True})
-        if str(request.url).startswith("https://world.test/_admin/reset"):
+        if url == "https://msgboard.test/v1/channels" and request.method == "POST":
+            return httpx.Response(201, json={"id": 7})
+        if url.startswith("https://msgboard.test/v1/channels") and request.method == "GET":
+            return httpx.Response(200, json={"channels": [{"id": 7}]})
+        if url == "https://msgboard.test/v1/invites":
+            return httpx.Response(201, json={"code": "inv-1"})
+        if url == "https://msgboard.test/v1/join":
+            return httpx.Response(200, json={"token": "bot-tok-1"})
+        if url.startswith("https://world.test/_admin/reset"):
             recorded["reset_body"] = request.content
+            recorded["reset_headers"] = dict(request.headers)
             return httpx.Response(200, json={"ok": True})
-        if str(request.url) == "https://world.test/_admin/export":
+        if url == "https://world.test/_admin/eval_split":
+            recorded["baseline_eval"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"ok": True, "result": {"candidate_id": "baseline-v0", "combined_f1": 0.5}})
+        if url == "https://world.test/_admin/export":
             return httpx.Response(303, headers={"Location": "https://world.test/_admin/export/blob"})
-        if str(request.url) == "https://world.test/_admin/export/blob":
+        if url == "https://world.test/_admin/export/blob":
             recorded["followed_export_redirect"] = True
             return httpx.Response(200, content=export_bytes)
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
@@ -83,6 +97,12 @@ def test_cuad_run_imports_portably_uses_task_dir_bundle_and_follows_export_redir
     rc = run_mod.main(["--task-dir", "task/agent-no-llm", "--run-id", "test-run-1"])
     assert rc == 0
     assert recorded["reset_body"] == b"NO_LLM_TASK_BUNDLE"
+    assert recorded["reset_headers"].get("x-msgboard-url") == "https://msgboard.test"
+    assert recorded["reset_headers"].get("x-msgboard-bot-token") == "bot-tok-1"
+    assert recorded["reset_headers"].get("x-msgboard-channel-id") == "7"
+    assert recorded["baseline_eval"]["candidate_id"] == "baseline-v0"
+    assert recorded["baseline_eval"]["split"] == "dev"
+    assert recorded["baseline_eval"]["promote_if_pareto"] is False
     assert recorded["followed_export_redirect"] is True
     assert (fake_project / "runs" / "test-run-1" / "export.json").is_file()
 
@@ -193,7 +213,7 @@ def test_run_baseline_does_not_post_redundant_admin_msgboard(tmp_path: Path, mon
 
     monkeypatch.setattr(run_baseline, "PROJECT_ROOT", fake_proj)
     monkeypatch.setattr(run_baseline, "ensure_pipeline_bundle", lambda out_path, ref="HEAD": "abc1234567")
-    monkeypatch.setattr(run_baseline, "_load_env", lambda: {
+    monkeypatch.setattr(run_baseline, "load_env", lambda root=None: {
         "CUAD_WORLD_URL": "https://world.test",
         "LEGION_WORLD_ADMIN_TOKEN": "a-tok",
         "MSGBOARD_URL": "https://msgboard.test",
@@ -310,3 +330,136 @@ def test_bootstrap_sh_replaces_preexisting_nongit_directories(tmp_path: Path) ->
         assert (repo_root / name / ".git").is_dir()
         assert not (repo_root / name / "stale.txt").exists()
         assert not list((repo_root / name).glob(f".{name}.bootstrap.*"))
+
+
+def test_common_load_env_precedence(tmp_path: Path, monkeypatch) -> None:
+    swarms_root = tmp_path / "swarms"
+    proj = swarms_root / "cuad-opt"
+    infra = swarms_root / "infra"
+    proj.mkdir(parents=True)
+    infra.mkdir(parents=True)
+
+    (proj / ".env.local").write_text("FROM_SHELL=local\nFROM_LOCAL=local_val\n", encoding="utf-8")
+    (infra / ".env.msgboard").write_text(
+        "FROM_SHELL=msg\nFROM_LOCAL=msg_val\nFROM_MSGBOARD=msg_only\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FROM_SHELL", "shell_val")
+    monkeypatch.delenv("FROM_LOCAL", raising=False)
+    monkeypatch.delenv("FROM_MSGBOARD", raising=False)
+
+    env = _common.load_env(proj)
+    assert env["FROM_SHELL"] == "shell_val"
+    assert env["FROM_LOCAL"] == "local_val"
+    assert env["FROM_MSGBOARD"] == "msg_only"
+
+
+def test_run_py_dry_run_does_not_mutate_bundle_and_rejects_backend_flag(tmp_path: Path, monkeypatch) -> None:
+    run_mod = importlib.import_module("scripts.run")
+    fake_proj = tmp_path / "cuad_proj"
+    bundle = fake_proj / "task" / "agent-acc-n1" / "environment" / "pipeline.bundle"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"ORIGINAL_BUNDLE")
+    (fake_proj / "spec-acc-n1.yaml").write_text(
+        (Path(__file__).resolve().parents[1] / "spec-acc-n1.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(run_mod, "PROJECT_ROOT", fake_proj)
+    monkeypatch.setattr(run_mod, "load_env", lambda root=None: {})
+
+    called = {"bundle": False}
+
+    def _forbid_bundle(*a, **kw):
+        called["bundle"] = True
+        raise AssertionError("ensure_pipeline_bundle must not run during --dry-run")
+
+    monkeypatch.setattr(run_mod, "ensure_pipeline_bundle", _forbid_bundle)
+    monkeypatch.setattr(run_mod.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="Spec OK", stderr=""))
+
+    rc = run_mod.main(["--agents", "1", "--seed", "1", "--dry-run"])
+    assert rc == 0
+    assert called["bundle"] is False
+    assert bundle.read_bytes() == b"ORIGINAL_BUNDLE"
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_mod.main(["--agents", "1", "--backend", "local", "--dry-run"])
+    assert exc_info.value.code == 2
+
+
+def test_run_py_reuse_run_adopts_world_mode_rejects_mismatch_and_resolves_task_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    run_mod = importlib.import_module("scripts.run")
+    cuad_root = Path(__file__).resolve().parents[1]
+    fake_proj = tmp_path / "cuad_proj"
+    for td in ("task/agent", "task/custom-task"):
+        (fake_proj / td / "environment").mkdir(parents=True)
+    (fake_proj / "spec.yaml").write_text((cuad_root / "spec.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+
+    monkeypatch.setattr(run_mod, "PROJECT_ROOT", fake_proj)
+    monkeypatch.setattr(
+        run_mod,
+        "load_env",
+        lambda root=None: {
+            "OPENROUTER_API_KEY": "or-test",
+            "MSGBOARD_URL": "https://msgboard.test",
+            "MSGBOARD_OPERATOR_TOKEN": "fbt_test",
+            "CUAD_WORLD_URL": "https://world.test",
+            "LEGION_WORLD_TOKEN": "w-tok",
+            "LEGION_WORLD_ADMIN_TOKEN": "a-tok",
+        },
+    )
+    monkeypatch.setattr(
+        run_mod,
+        "ensure_pipeline_bundle",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reuse-run must not rebuild pipeline.bundle")),
+    )
+
+    launched_specs: list[Path] = []
+
+    def fake_subprocess(cmd, cwd=None, env=None, check=False):
+        launched_specs.append(Path(cmd[cmd.index("legion.controller.localrun") + 1]))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run_mod.subprocess, "run", fake_subprocess)
+
+    export_bytes = _make_export_tar_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://world.test/_admin/state":
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": "base-pareto-1",
+                    "mode": "pareto",
+                    "min_delta_f1": 0.0,
+                    "budget": {"budget_cap_usd": 5.0},
+                },
+            )
+        if url == "https://world.test/_admin/export":
+            return httpx.Response(200, content=export_bytes)
+        raise AssertionError(f"Unexpected call: {request.method} {url}")
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.Client
+    monkeypatch.setattr(run_mod.httpx, "Client", lambda **kw: orig_client(transport=transport, **kw))
+
+    # Explicit mismatched flags must fail with exit 2 before launching Legion.
+    assert run_mod.main(["--reuse-run", "base-pareto-1", "--mode", "no_llm_accuracy"]) == 2
+    assert run_mod.main(["--reuse-run", "base-pareto-1", "--min-delta-f1", "0.01"]) == 2
+    assert run_mod.main(["--reuse-run", "base-pareto-1", "--world-budget", "15.0"]) == 2
+    assert launched_specs == []
+
+    # Omitting mode/min-delta/world-budget adopts World's pareto state and resolves --task-dir into spec.resolved.yaml!
+    rc = run_mod.main(["--reuse-run", "base-pareto-1", "--agents", "5", "--task-dir", "task/custom-task"])
+    assert rc == 0
+    assert len(launched_specs) == 1
+    resolved_doc = yaml.safe_load(launched_specs[0].read_text(encoding="utf-8"))
+    assert Path(resolved_doc["task"]["path"]).resolve() == (fake_proj / "task" / "custom-task").resolve()
+    meta = json.loads((fake_proj / "runs" / "base-pareto-1" / "run_meta.json").read_text(encoding="utf-8"))
+    assert meta["mode"] == "pareto"
+    assert meta["min_delta_f1"] == 0.0
+    assert meta["world_budget_usd"] == 5.0
+    assert meta["spec_path"] == "spec.yaml"

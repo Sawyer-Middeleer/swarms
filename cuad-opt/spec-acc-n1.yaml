@@ -25,12 +25,12 @@ environment:
   backend: modal
   app_name: cuad-opt-sandboxes
 limits:
-  run_timeout_seconds: ${RUN_TIMEOUT_S:-8400}
-  trial_hours: 3
-  agent_max_turns: 250
-  budget_usd: ${BUDGET_USD:-4.0}
+  run_timeout_seconds: ${RUN_TIMEOUT_S:-45000}
+  trial_hours: ${TRIAL_HOURS:-16}
+  agent_max_turns: ${AGENT_MAX_TURNS:-50}
+  budget_usd: ${BUDGET_USD:-2.0}
 loop:
   every: turn_end
   prompt: "Check world.get_status and world.get_leaderboard. Pick the highest-leverage next hypothesis across your toolkit (TypeSafe Jev via ctx.jev_query, trained GPU/CPU models via world.run_training_job, Docling layout parsing, precision NLP/regex, or ensembling your trained artifacts), verify locally, and submit directly to dev to beat the #1 combined_f1."
   while:
-    until: ${LOOP_UNTIL:-2h}
+    until: ${LOOP_UNTIL:-12h}
