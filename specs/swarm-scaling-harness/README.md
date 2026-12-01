@@ -4,24 +4,23 @@
 
 You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawyer-Middeleer/swarms`.
 
-- **Status:** Ready to implement (0 of 6 slices landed).
+- **Status:** Slices 1–5 implemented (+ Modal cost tweaks: `1 CPU / 2 GiB` agent sandboxes and `30s` worker `scaledown_window`). Slice 6 (`--backend local`) remains optional.
 - **Last updated:** 2026-12-01
-- **Exact next pickup point:** Start at **[Slice 1 — Contracts, Parameterized Specs & Launch/Archive Seams](slices/01-launch-archive-and-contracts.md)** on a new feature branch off `main`.
+- **Exact next pickup point:** Redeploy `cuad-opt-services` (`uv run modal deploy services/modal_app.py`) and `swarm-msgboard` (`uv run python ../infra/setup_msgboard.py`) to pick up the `30s` scaledown window, then run the `N in {1, 4, 16}` sweep (or implement optional **[Slice 6 — Local Execution Backend](slices/06-local-execution-backend.md)** if local Docker execution is desired later).
 - **Active constraints & warnings:**
-  - **Zero `services/` or `legion/` edits required.** `cuad-opt/services/` is baked into Modal container images (`services/modal_app.py:320-325`); keep offline analysis in `cuad-opt/scaling/` and the optional local execution server in `cuad-opt/local_backend/` so Modal images never rebuild or drift.
   - **Hard cutover (no legacy shims).** The new timeline and scaling-analysis modules require the v1 sweep schema (`run_meta.json`, `legion_run.json`, `legion_events.jsonl`, `events.jsonl`, `export.json`, `pipeline.bundle`, `test_trajectory.json`) and fail fast with explicit errors on missing files or invalid schema versions.
   - **Pure stdlib core.** Everything under `cuad-opt/scaling/` except `scaling/figures.py` MUST import zero third-party plotting/numerical libraries (`numpy`, `matplotlib`). Optional plotting lives behind `[project.optional-dependencies] analysis = ["numpy>=1.26", "matplotlib>=3.9"]`.
   - **Humans merge.** Land each slice (or coherent PR group) on a branch via PR; never commit directly to `main`.
-  - **Keep CI green:** `uv run --frozen --extra dev ruff check ..` and `PYTHONPATH=".:../legion/src" uv run --frozen --extra dev pytest -v <affected tests>` (run the full `pytest -v` suite once when all slices finish).
+  - **Keep CI green:** `uv run --frozen --extra dev ruff check ..` and `PYTHONPATH=".:../legion/src" uv run --frozen --extra dev pytest -v`.
 
 ### Global TODO Checklist
 
-- [ ] **Slice 1** (`slices/01-launch-archive-and-contracts.md`) — Add `[analysis]` extra in `pyproject.toml`, parameterize `spec-no-llm.yaml` & `spec-acc-n1.yaml` (including `AGENT_MAX_TURNS:-50` and `TRIAL_HOURS:-16`), neutralize hardcoded 2h/\$5 text in `prompts/team-*.md`, add `scaling/{__init__,schemas,launch,manifest}.py`, and update `scripts/run.py` & `scripts/archive_run.py`.
-- [ ] **Slice 2** (`slices/02-hidden-test-trajectory.md`) — Add `scaling/test_eval.py` and update `scripts/eval_test.py` for fast `/_admin/state` promoted-history scoring, idempotent resume, adaptive `bump_budget_usd`, and crash-safe incremental writes to `test_trajectory.json`. *(Unblocks running & scoring the real $N \in \{1,2,4,8\}$ sweep!)*
-- [ ] **Slice 3** (`slices/03-token-cost-timeline.md`) — Add `scaling/timeline.py` with exact `legion/controller/health.py` & `prices.py` token/cost parity (pinned by CI parity test), sub-turn `[turn_started, turn_ended]` proration, `spend_ledger` World spend excluding post-run `test-*` rows, and `current_main_test_f1(t)` incumbent trajectories.
-- [ ] **Slice 4** (`slices/04-trajectory-diagnostics.md`) — Add `scaling/diagnostics.py` computing dual-channel cross-agent lineage (git ancestry + trained-artifact references) and causal-DAG + linear-`main` EvoTrace code-cycling rates from `export.json` + `pipeline.bundle`.
-- [ ] **Slice 5** (`slices/05-ord-ladder-and-reporting.md`) — Add `scaling/ord_ladder.py` (anti-leakage dev-selected Independent Best-of-$k$, pure-stdlib 3×3 OLS Ord $\lambda$, paired stratified seed-cluster bootstrap 90% CIs, censored F1 milestones), `scaling/report.py`, `scaling/figures.py`, and `scripts/analyze_scaling.py`.
-- [ ] **Slice 6** (`slices/06-local-execution-backend.md`) — Add optional `--backend local` execution (`local_backend/` + `scripts/local_stack.py` + `spec-*-local.yaml`: Docker sandboxes + local Msgboard + local CPU/RTX-GPU World server) so sweeps can run locally for \$0 Modal spend (OpenRouter + TypeSafe `Jev` APIs only) while keeping `--backend modal` intact.
+- [x] **Slice 1** (`slices/01-launch-archive-and-contracts.md`) — Added `[analysis]` extra in `pyproject.toml`, parameterized `spec-no-llm.yaml` & `spec-acc-n1.yaml` (`AGENT_MAX_TURNS:-50`, `TRIAL_HOURS:-16`, `BUDGET_USD:-2.0`), neutralized hardcoded 2h/\$5 text in `prompts/team-*.md`, added `scaling/{__init__,schemas,launch,manifest}.py`, updated `scripts/run.py` & `scripts/archive_run.py`, and applied Modal cost tweaks (`1 CPU / 2 GiB` sandboxes, `30s` worker scaledown).
+- [x] **Slice 2** (`slices/02-hidden-test-trajectory.md`) — Added `scaling/test_eval.py` and updated `scripts/eval_test.py` for fast `/_admin/state` promoted-history scoring, idempotent resume, adaptive `bump_budget_usd`, and crash-safe incremental writes to `test_trajectory.json`.
+- [x] **Slice 3** (`slices/03-token-cost-timeline.md`) — Added `scaling/timeline.py` with exact `legion/controller/health.py` & `prices.py` token/cost parity (pinned by CI parity test), sub-turn `[turn_started, turn_ended]` proration, `spend_ledger` World spend excluding post-run `test-*` rows, and `current_main_test_f1(t)` incumbent trajectories.
+- [x] **Slice 4** (`slices/04-trajectory-diagnostics.md`) — Added `scaling/diagnostics.py` computing dual-channel cross-agent lineage (git ancestry + trained-artifact references) and causal-DAG + linear-`main` EvoTrace code-cycling rates from `export.json` + `pipeline.bundle`.
+- [x] **Slice 5** (`slices/05-ord-ladder-and-reporting.md`) — Added `scaling/ord_ladder.py` (anti-leakage dev-selected Independent Best-of-$k$, pure-stdlib 3×3 OLS Ord $\lambda$, paired stratified seed-cluster bootstrap 90% CIs, censored F1 milestones), `scaling/report.py`, `scaling/figures.py`, and `scripts/analyze_scaling.py`.
+- [ ] **Slice 6 (Optional)** (`slices/06-local-execution-backend.md`) — Optional `--backend local` execution (`local_backend/` + `scripts/local_stack.py` + `spec-*-local.yaml`). Deferred while running all-Modal `N in {1, 4, 16}` sweeps.
 
 > **Handoff instruction:** Before ending your pass, update the **Status**, **Last updated**, **Exact next pickup point**, and **Global TODO Checklist** above with the exact commit/PR state and any newly discovered edge cases.
 

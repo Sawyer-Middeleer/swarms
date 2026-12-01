@@ -13,3 +13,6 @@ extend-exclude = [
 [lint]
 select = ["E", "F", "I", "UP", "B"]
 ignore = ["E501"]
+
+[lint.isort]
+known-first-party = ["scaling", "scripts"]

@@ -1,7 +1,7 @@
-"""Archive full post-run state (World export, Msgboard transcript, artifact sources) for a cuad-opt run.
+"""Archive full post-run state (World export, Legion logs, Msgboard transcript, artifact sources).
 
 Usage:
-    uv run python scripts/archive_run.py <run_id> [--skip-msgboard]
+    uv run python scripts/archive_run.py <run_id> [--skip-msgboard] [--force]
 """
 
 from __future__ import annotations
@@ -11,7 +11,9 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -20,6 +22,12 @@ from dotenv import dotenv_values
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOCAL_ENV = PROJECT_ROOT / ".env.local"
 MSGBOARD_ENV = PROJECT_ROOT.parent / "infra" / ".env.msgboard"
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scaling.launch import archive_legion_bundle  # noqa: E402
+from scaling.schemas import RunMeta, load_run_meta, save_run_meta  # noqa: E402
 
 
 def _load_env() -> dict[str, str]:
@@ -33,26 +41,49 @@ def _load_env() -> dict[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Archive complete World export, Msgboard logs, and artifact source files.")
+    parser = argparse.ArgumentParser(
+        description="Archive complete World export, Legion events, Msgboard logs, and artifact source files."
+    )
     parser.add_argument("run_id")
     parser.add_argument("--skip-msgboard", action="store_true")
+    parser.add_argument("--force", action="store_true", help="Archive even if World active run_id differs")
     args = parser.parse_args(argv)
 
     env = _load_env()
+    for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
+        if not env.get(req):
+            print(f"Missing required env var {req}.", file=sys.stderr)
+            return 2
+
     run_dir = PROJECT_ROOT / "runs" / args.run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    existing_meta: RunMeta | None = None
+    if (run_dir / "run_meta.json").is_file():
+        existing_meta = load_run_meta(run_dir)
+
+    world_url = env["CUAD_WORLD_URL"].rstrip("/")
+    admin_hdrs = {"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]}
 
     with httpx.Client(timeout=180.0, follow_redirects=True) as client:
-        r = client.get(
-            f"{env['CUAD_WORLD_URL'].rstrip('/')}/_admin/export",
-            headers={"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]},
-        )
+        st = client.get(f"{world_url}/_admin/state", headers=admin_hdrs)
+        st.raise_for_status()
+        active_run_id = str(st.json().get("run_id") or "")
+        if not args.force and active_run_id != args.run_id:
+            print(
+                f"Refusing to overwrite runs/{args.run_id}: World active run_id is {active_run_id!r} "
+                f"(pass --force to override).",
+                file=sys.stderr,
+            )
+            return 2
+
+        run_dir.mkdir(parents=True, exist_ok=True)
+        r = client.get(f"{world_url}/_admin/export", headers=admin_hdrs)
         r.raise_for_status()
         with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:gz") as tar:
             tar.extractall(path=run_dir, filter="data")
         print(f"[{args.run_id}] Saved fresh World export -> {run_dir}")
 
-        if not args.skip_msgboard and env.get("MSGBOARD_URL") and env.get("MSGBOARD_OPERATOR_TOKEN"):
+        skip_mb = args.skip_msgboard or (existing_meta is not None and existing_meta.agents == 1)
+        if not skip_mb and env.get("MSGBOARD_URL") and env.get("MSGBOARD_OPERATOR_TOKEN"):
             mb_url = env["MSGBOARD_URL"].rstrip("/")
             mb_hdrs = {"Authorization": f"Bearer {env['MSGBOARD_OPERATOR_TOKEN']}"}
             ch_r = client.get(f"{mb_url}/v1/channels", headers=mb_hdrs)
@@ -88,7 +119,42 @@ def main(argv: list[str] | None = None) -> int:
             (run_dir / "msgboard.json").write_text(json.dumps(dump, indent=2) + "\n", encoding="utf-8")
             print(f"[{args.run_id}] Saved Msgboard archive ({len(channels)} channels, {total_msgs} messages)")
 
+    legion_info = archive_legion_bundle(
+        PROJECT_ROOT / ".legion",
+        args.run_id,
+        run_dir,
+        explicit_dir=existing_meta.legion_run_dir if existing_meta is not None else None,
+    )
+    if legion_info["legion_run_dir"]:
+        print(f"[{args.run_id}] Archived Legion bundle ({legion_info['legion_run_dir']}, stop_reason={legion_info['stop_reason']})")
+
     exp = json.loads((run_dir / "export.json").read_text(encoding="utf-8"))
+    if existing_meta is not None:
+        budget_doc = exp.get("budget") if isinstance(exp.get("budget"), dict) else {}
+        world_spent = float(budget_doc.get("spent_usd", existing_meta.world_spent_at_exit_usd))
+        world_cap = float(existing_meta.world_budget_usd)
+        updated = replace(
+            existing_meta,
+            mode=str(exp.get("mode") or existing_meta.mode),  # type: ignore[arg-type]
+            min_delta_f1=float(exp.get("min_delta_f1", existing_meta.min_delta_f1)),
+            stop_reason=(
+                str(legion_info["stop_reason"])
+                if legion_info["legion_run_dir"] is not None
+                else existing_meta.stop_reason
+            ),
+            budget_stop=(
+                legion_info["budget_stop"]
+                if legion_info["legion_run_dir"] is not None
+                else existing_meta.budget_stop
+            ),
+            legion_run_dir=legion_info["legion_run_dir"] or existing_meta.legion_run_dir,
+            started_at=str(legion_info["started_at"] or existing_meta.started_at),
+            ended_at=str(legion_info["ended_at"] or existing_meta.ended_at),
+            world_spent_at_exit_usd=round(world_spent, 6),
+            world_budget_exhausted=world_cap > 0 and world_spent >= world_cap - 1e-6,
+        )
+        save_run_meta(run_dir / "run_meta.json", updated)
+
     out_root = run_dir / "artifacts_src"
     out_root.mkdir(parents=True, exist_ok=True)
     count = 0

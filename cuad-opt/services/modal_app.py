@@ -339,7 +339,7 @@ gpu_ml_image = _base_gpu_ml_image
     max_containers=10,
     volumes={"/vol": state_vol},
     timeout=300,
-    scaledown_window=180,
+    scaledown_window=30,
 )
 def eval_doc_worker(
     repo_tar: bytes,
@@ -480,7 +480,7 @@ def eval_doc_worker(
     gpu="L4",
     volumes={"/vol": state_vol},
     timeout=300,
-    scaledown_window=180,
+    scaledown_window=30,
 )
 def parse_pdf_docling_gpu(doc_rel_path: str, pages: list[int] | None = None) -> dict[str, Any]:
     """Parse a CUAD PDF (or specific 1-indexed pages) on L4 GPU via Docling."""
@@ -570,7 +570,7 @@ def _run_training_impl(run_id: str, artifact_name: str, train_script: str, predi
     gpu="L4",
     volumes={"/vol": state_vol},
     timeout=900,
-    scaledown_window=180,
+    scaledown_window=30,
 )
 def run_training_gpu(run_id: str, artifact_name: str, train_script: str, predict_script: str = "") -> dict[str, Any]:
     return _run_training_impl(run_id, artifact_name, train_script, predict_script)
@@ -582,7 +582,7 @@ def run_training_gpu(run_id: str, artifact_name: str, train_script: str, predict
     memory=4096,
     volumes={"/vol": state_vol},
     timeout=600,
-    scaledown_window=120,
+    scaledown_window=30,
 )
 def run_training_cpu(run_id: str, artifact_name: str, train_script: str, predict_script: str = "") -> dict[str, Any]:
     return _run_training_impl(run_id, artifact_name, train_script, predict_script)
@@ -593,7 +593,7 @@ def run_training_cpu(run_id: str, artifact_name: str, train_script: str, predict
     gpu="L4",
     volumes={"/vol": state_vol},
     timeout=120,
-    scaledown_window=120,
+    scaledown_window=30,
 )
 def infer_artifact_gpu(run_id: str, artifact_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Run `/vol/artifacts/<run_id>/<artifact_name>/predict.py:predict(artifact_dir, payload)` on L4 GPU."""
