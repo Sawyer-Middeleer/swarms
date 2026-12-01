@@ -867,7 +867,7 @@ def test_world_service_persist_and_restore_with_readonly_git_pack_files(
     svc._run_id = "run-pack"
     svc._sync_lock = threading.RLock()
 
-    monkeypatch.setattr(modal_app, "state_vol", SimpleNamespace(commit=lambda: None, reload=lambda: None))
+    monkeypatch.setattr(modal_app, "world_private_vol", SimpleNamespace(commit=lambda: None, reload=lambda: None))
 
     run_local = svc.local_root / "runs" / "run-pack"
     pack_dir = run_local / "pipeline.git" / "objects" / "pack"
@@ -898,3 +898,438 @@ def test_world_service_persist_and_restore_with_readonly_git_pack_files(
         for child in p.rglob("*"):
             if child.is_file():
                 os.chmod(child, 0o700)
+
+
+def test_http_app_has_zero_top_level_modal_import() -> None:
+    import ast
+
+    http_app_path = Path(__file__).resolve().parents[1] / "services" / "http_app.py"
+    tree = ast.parse(http_app_path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            assert all(alias.name != "modal" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "modal"
+
+
+async def test_http_app_validation_allowlist_and_removed_msgboard(tmp_path: Path) -> None:
+    svc = _StubWorldService(tmp_path, budget_cap_usd=1.0)
+    eval_tok = svc._world.mint_eval_token("eval-allowlist")
+    seed_bundle = _make_seed_bundle(tmp_path)
+    svc._world.seed_from_bundle_bytes(seed_bundle)
+
+    asgi = modal_app.build_world_asgi(svc)
+    admin_hdrs = {"X-World-Token": svc.admin_token}
+    eval_hdrs = {"Authorization": f"Bearer {eval_tok}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        # Invalid mode on /_admin/reset returns 400.
+        r_bad_mode = await client.post(
+            "/_admin/reset",
+            params={"run_id": "bad-mode-run", "mode": "bogus_mode"},
+            headers=admin_hdrs,
+            content=seed_bundle,
+        )
+        assert r_bad_mode.status_code == 400
+        assert "invalid mode" in r_bad_mode.json()["error"]
+
+        # Removed /_admin/msgboard returns 404.
+        r_mb = await client.post(
+            "/_admin/msgboard",
+            headers=admin_hdrs,
+            json={"url": "https://mb.test", "bot_token": "tok", "channel_id": 1},
+        )
+        assert r_mb.status_code == 404
+
+        # Non-allowlisted /proxy/v1/* subpaths return 404.
+        for bad_sub in ("/proxy/v1/models", "/proxy/v1/auth/key"):
+            r_get = await client.get(bad_sub, headers=eval_hdrs)
+            r_post = await client.post(bad_sub, headers=eval_hdrs, json={})
+            assert r_get.status_code == 404
+            assert r_post.status_code == 404
+
+        # Non-POST on allowlisted /proxy/v1/chat/completions returns 405 with Allow: POST.
+        for bad_method in ("GET", "DELETE"):
+            r_meth = await client.request(bad_method, "/proxy/v1/chat/completions", headers=eval_hdrs)
+            assert r_meth.status_code == 405
+            assert r_meth.headers.get("allow") == "POST"
+
+        # /_gpu/docling rejects non-pdfs paths (private_data/, world/, bare pdfs).
+        for non_pdf in ("private_data/dev_manifest.json", "world/world.db", "pdfs"):
+            r_doc = await client.post("/_gpu/docling", headers=eval_hdrs, json={"doc_rel_path": non_pdf})
+            assert r_doc.status_code == 400
+
+
+def test_make_eval_runner_handles_starmap_exceptions_with_return_exceptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    world_cls = modal_app.WorldService._get_user_cls()
+    svc = world_cls.__new__(world_cls)
+    svc._run_id = "r-starmap"
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeFn:
+        def starmap(self, call_args: list[Any], **kwargs: Any):
+            captured_kwargs.update(kwargs)
+            assert len(call_args) == 2
+            return iter(
+                [
+                    {"doc_id": "d1", "predictions": {"Governing Law": ["NY"]}, "elapsed_s": 0.4, "error": ""},
+                    RuntimeError("worker OOM"),
+                ]
+            )
+
+    monkeypatch.setattr(modal_app.modal.Function, "from_name", staticmethod(lambda app, name: _FakeFn()))
+    runner = svc._make_eval_runner()
+    outcomes = runner(
+        repo_tar=b"tar",
+        docs=[{"doc_id": "d1", "pdf_rel_path": "pdfs/d1.pdf"}, {"doc_id": "d2", "pdf_rel_path": "pdfs/d2.pdf"}],
+        clauses=[{"name": "Governing Law", "description": "Law"}],
+        eval_id="ev-1",
+        eval_token="tok-1",
+        proxy_base_url="https://w/proxy/v1",
+        world_base_url="https://w",
+        extra_env={},
+    )
+    assert captured_kwargs.get("return_exceptions") is True
+    assert captured_kwargs.get("order_outputs") is True
+    assert len(outcomes) == 2
+    assert outcomes[0].doc_id == "d1" and outcomes[0].error == "" and outcomes[0].predictions == {"Governing Law": ["NY"]}
+    assert outcomes[1].doc_id == "d2"
+    assert "RuntimeError: worker OOM" in outcomes[1].error
+    assert outcomes[1].predictions == {"Governing Law": []}
+
+
+def test_run_training_impl_cleans_dirty_art_dir_on_failure_and_sets_train_env(tmp_path: Path) -> None:
+    artifacts_root = tmp_path / "artifacts"
+    train_data_root = tmp_path / "train_data"
+    train_data_root.mkdir(parents=True)
+    commits = 0
+
+    def fake_commit() -> None:
+        nonlocal commits
+        commits += 1
+
+    fail_res = modal_app._run_training_impl(
+        "run-1",
+        "bad-art",
+        "import pathlib; pathlib.Path('partial.bin').write_text('dirty'); raise SystemExit(1)",
+        "def predict(d, p): return {}",
+        artifacts_root=artifacts_root,
+        train_data_root=train_data_root,
+        reload_fn=lambda: None,
+        commit_fn=fake_commit,
+    )
+    assert fail_res["exit_code"] == 1
+    assert fail_res["files"] == []
+    assert commits == 0
+    assert not (artifacts_root / "run-1" / "bad-art").exists()
+
+    ok_res = modal_app._run_training_impl(
+        "run-1",
+        "good-art",
+        (
+            "import json, os, pathlib\n"
+            "info = {\n"
+            "  'data_dir': os.environ['CUAD_DATA_DIR'],\n"
+            "  'manifest': os.environ['CUAD_TRAIN_MANIFEST'],\n"
+            "  'texts': os.environ['CUAD_TRAIN_TEXTS'],\n"
+            "}\n"
+            "pathlib.Path('env.json').write_text(json.dumps(info))\n"
+        ),
+        "def predict(d, p): return {'ok': True}",
+        artifacts_root=artifacts_root,
+        train_data_root=train_data_root,
+        reload_fn=lambda: None,
+        commit_fn=fake_commit,
+    )
+    assert ok_res["exit_code"] == 0
+    assert commits == 1
+    assert "env.json" in ok_res["files"]
+    env_info = json.loads((artifacts_root / "run-1" / "good-art" / "env.json").read_text(encoding="utf-8"))
+    assert env_info["data_dir"] == str(train_data_root)
+    assert env_info["manifest"] == str(train_data_root / "train_manifest.json")
+    assert env_info["texts"] == str(train_data_root / "train_texts.jsonl")
+
+
+def test_eval_doc_worker_cleans_sys_path_and_modules_on_exception(tmp_path: Path) -> None:
+    import io
+    import sys
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content in {
+            "cuad_pipeline/__init__.py": b"",
+            "cuad_pipeline/contract.py": (
+                b"class ClauseSpec:\n    def __init__(self, name, description=''):\n        self.name = name\n"
+                b"class RuntimeContext:\n    def __init__(self, **kw):\n        pass\n"
+            ),
+            "cuad_pipeline/extract.py": b"def extract(pdf_path, clauses, ctx):\n    raise RuntimeError('boom')\n",
+        }.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+
+    vol_root = tmp_path / "vol"
+    (vol_root / "pdfs").mkdir(parents=True)
+    (vol_root / "pdfs" / "doc1.pdf").write_bytes(b"%PDF-1.4")
+    before_path = list(sys.path)
+
+    out = modal_app.eval_doc_worker.local(
+        buf.getvalue(),
+        "pdfs/doc1.pdf",
+        "doc1",
+        [{"name": "Governing Law", "description": ""}],
+        "run-1",
+        "https://proxy",
+        "https://world",
+        "tok",
+        {},
+        vol_root=vol_root,
+    )
+    assert "RuntimeError: boom" in out["error"]
+    assert sys.path == before_path
+    assert not any(m == "cuad_pipeline" or m.startswith("cuad_pipeline.") for m in sys.modules)
+
+
+def test_docling_parser_and_artifact_infer_caching_and_conditional_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    import pymupdf as fitz
+
+    # Create a tiny valid PDF.
+    vol_root = tmp_path / "vol"
+    (vol_root / "pdfs").mkdir(parents=True)
+    pdf_file = vol_root / "pdfs" / "d1.pdf"
+    doc = fitz.open()
+    doc.new_page()
+    doc.save(str(pdf_file))
+    doc.close()
+
+    hf_cache_dir = tmp_path / "hf_cache"
+    hf_cache_dir.mkdir(parents=True)
+    hf_commits = 0
+    hf_reloads = 0
+    converter_inits = 0
+
+    class _FakeDoc:
+        def export_to_markdown(self) -> str:
+            return "# Parsed Contract"
+
+    class _FakeConverter:
+        def __init__(self) -> None:
+            nonlocal converter_inits
+            converter_inits += 1
+
+        def convert(self, path: str) -> Any:
+            # First call simulates writing model weights into hf_cache; second call leaves cache unchanged.
+            marker = hf_cache_dir / "model.bin"
+            if not marker.exists():
+                marker.write_bytes(b"weights-v1")
+            return SimpleNamespace(document=_FakeDoc())
+
+    fake_docling = types.ModuleType("docling")
+    fake_dc = types.ModuleType("docling.document_converter")
+    fake_dc.DocumentConverter = _FakeConverter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "docling", fake_docling)
+    monkeypatch.setitem(sys.modules, "docling.document_converter", fake_dc)
+
+    monkeypatch.setattr(
+        modal_app,
+        "hf_cache_vol",
+        SimpleNamespace(
+            reload=lambda: _inc_hf_reload(),
+            commit=lambda: _inc_hf_commit(),
+        ),
+    )
+    monkeypatch.setattr(modal_app, "pdfs_vol", SimpleNamespace(reload=lambda: None))
+    monkeypatch.setattr(modal_app.modal, "is_local", lambda: False)
+
+    def _inc_hf_reload() -> None:
+        nonlocal hf_reloads
+        hf_reloads += 1
+
+    def _inc_hf_commit() -> None:
+        nonlocal hf_commits
+        hf_commits += 1
+
+    parser_cls = modal_app.DoclingParser._get_user_cls()
+    parser = parser_cls()
+    parser._pdfs_root = vol_root
+    parser._hf_cache_root = hf_cache_dir
+    parser.startup()
+    assert converter_inits == 1
+    assert hf_reloads == 1
+    assert hf_commits == 0
+
+    # First parse populates hf_cache -> commits once; reuses cached converter.
+    r1 = parser.parse("pdfs/d1.pdf")
+    assert r1["markdown"] == "# Parsed Contract"
+    assert converter_inits == 1
+    assert hf_commits == 1
+
+    # Second parse leaves hf_cache unchanged -> zero additional commit!
+    r2 = parser.parse("pdfs/d1.pdf")
+    assert r2["markdown"] == "# Parsed Contract"
+    assert converter_inits == 1
+    assert hf_commits == 1
+
+    # ArtifactInfer caches imported predict.py module across calls when mtime is unchanged.
+    art_root = tmp_path / "artifacts"
+    art_dir = art_root / "run-1" / "clf_v1"
+    art_dir.mkdir(parents=True)
+    predict_py = art_dir / "predict.py"
+    predict_py.write_text(
+        "LOADS = 0\n"
+        "def predict(artifact_dir, payload):\n"
+        "    global LOADS\n"
+        "    LOADS += 1\n"
+        "    return {'calls': LOADS, 'echo': payload}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(modal_app, "artifacts_vol", SimpleNamespace(reload=lambda: None))
+    infer_cls = modal_app.ArtifactInfer._get_user_cls()
+    infer_obj = infer_cls()
+    infer_obj._artifacts_root = art_root
+    infer_obj.startup()
+
+    res_a = infer_obj.infer("run-1", "clf_v1", {"x": 1})
+    res_b = infer_obj.infer("run-1", "clf_v1", {"x": 2})
+    assert res_a["result"] == {"calls": 1, "echo": {"x": 1}}
+    assert res_b["result"] == {"calls": 2, "echo": {"x": 2}}
+
+
+def test_world_service_persist_to_vol_uses_incremental_git_push_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world_cls = modal_app.WorldService._get_user_cls()
+    svc = world_cls.__new__(world_cls)
+    svc.vol_root = tmp_path / "vol_world"
+    svc.local_root = tmp_path / "local_world"
+    svc.data_root = tmp_path / "data"
+    svc.artifacts_root = tmp_path / "artifacts"
+    _make_fake_data(svc.data_root)
+    svc._run_id = "run-mirror"
+    svc._sync_lock = threading.RLock()
+
+    monkeypatch.setattr(modal_app, "world_private_vol", SimpleNamespace(commit=lambda: None, reload=lambda: None))
+
+    world = CuadOptWorld(
+        work_root=svc.local_root,
+        data_root=svc.data_root,
+        artifacts_root=svc.artifacts_root,
+        run_id="run-mirror",
+        clauses=[{"name": "Governing Law", "description": "Law"}],
+    )
+    svc._world = world
+    head1 = world.seed_from_bundle_bytes(_make_seed_bundle(tmp_path))
+
+    svc._persist_to_vol()
+    vol_git = svc.vol_root / "runs" / "run-mirror" / "pipeline.git"
+    assert (vol_git / "HEAD").is_file()
+    vol_main_1 = subprocess.run(
+        ["git", "-C", str(vol_git), "rev-parse", "refs/heads/main"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert vol_main_1 == head1
+
+    # Add a candidate commit & promote main, then persist again incrementally.
+    patch = (
+        "diff --git a/extract.py b/extract.py\n"
+        "--- a/extract.py\n"
+        "+++ b/extract.py\n"
+        "@@ -1 +1 @@\n"
+        "-VERSION = 1\n"
+        "+VERSION = 2\n"
+    )
+    sha2, _ = world._create_candidate_commit("main", patch, "agent-1", "v2", "cand-v2")
+    subprocess.run(["git", "-C", str(world.bare_repo), "update-ref", "refs/heads/main", sha2], check=True)
+
+    svc._persist_to_vol()
+    vol_main_2 = subprocess.run(
+        ["git", "-C", str(vol_git), "rev-parse", "refs/heads/main"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    vol_cand_2 = subprocess.run(
+        ["git", "-C", str(vol_git), "rev-parse", "refs/candidates/cand-v2"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert vol_main_2 == sha2
+    assert vol_cand_2 == sha2
+
+
+def test_modal_volume_isolation_and_resource_specs() -> None:
+    import inspect
+
+    from modal._utils.async_utils import synchronizer
+
+    def _fn(modal_obj: Any) -> Any:
+        return synchronizer._translate_in(modal_obj)
+
+    def _cls_fn(modal_cls: Any) -> Any:
+        return synchronizer._translate_in(modal_cls._get_class_service_function())
+
+    def _vol_map(fn_obj: Any) -> dict[str, tuple[str, bool]]:
+        return {mount: (v.name, bool(v.read_only)) for mount, v in fn_obj._function_info.volumes.items()}
+
+    def _autoscaler(fn_obj: Any) -> Any:
+        return inspect.getclosurevars(fn_obj._load).nonlocals["autoscaler_settings"]
+
+    eval_fn = _fn(modal_app.eval_doc_worker)
+    assert _vol_map(eval_fn) == {
+        "/vol/pdfs": ("cuad-opt-pdfs", True),
+        "/vol/artifacts": ("cuad-opt-artifacts", True),
+    }
+    assert _autoscaler(eval_fn).scaledown_window == 60
+
+    docling_fn = _cls_fn(modal_app.DoclingParser)
+    assert _vol_map(docling_fn) == {
+        "/vol/pdfs": ("cuad-opt-pdfs", True),
+        "/vol/hf_cache": ("cuad-opt-hf-cache", False),
+    }
+    assert _autoscaler(docling_fn).max_containers == 2
+    assert _autoscaler(docling_fn).scaledown_window == 60
+
+    train_gpu_fn = _fn(modal_app.run_training_gpu)
+    assert _vol_map(train_gpu_fn) == {
+        "/vol/train_data": ("cuad-opt-train-data", True),
+        "/vol/artifacts": ("cuad-opt-artifacts", False),
+        "/vol/hf_cache": ("cuad-opt-hf-cache", False),
+    }
+    assert _autoscaler(train_gpu_fn).max_containers == 2
+    assert _autoscaler(train_gpu_fn).scaledown_window == 30
+
+    train_cpu_fn = _fn(modal_app.run_training_cpu)
+    assert _vol_map(train_cpu_fn) == {
+        "/vol/train_data": ("cuad-opt-train-data", True),
+        "/vol/artifacts": ("cuad-opt-artifacts", False),
+    }
+    assert _autoscaler(train_cpu_fn).max_containers == 2
+    assert _autoscaler(train_cpu_fn).scaledown_window == 60
+
+    infer_fn = _cls_fn(modal_app.ArtifactInfer)
+    assert _vol_map(infer_fn) == {
+        "/vol/artifacts": ("cuad-opt-artifacts", True),
+        "/vol/hf_cache": ("cuad-opt-hf-cache", False),
+    }
+    assert _autoscaler(infer_fn).max_containers == 2
+    assert _autoscaler(infer_fn).scaledown_window == 60
+
+    ws_fn = _cls_fn(modal_app.WorldService)
+    assert _vol_map(ws_fn) == {
+        "/vol/private": ("cuad-opt-world-private", False),
+        "/vol/artifacts": ("cuad-opt-artifacts", False),
+    }
+    assert ws_fn._function_info.cpu == pytest.approx(1.0)
+    assert ws_fn._function_info.memory_mib == 1024
+    assert _autoscaler(ws_fn).max_containers == 1
+    assert _autoscaler(ws_fn).scaledown_window == 90

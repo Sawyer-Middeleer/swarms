@@ -26,6 +26,13 @@ MSGBOARD_ENV = INFRA_ROOT / ".env.msgboard"
 LOCAL_ENV = PROJECT_ROOT / ".env.local"
 APP_NAME = "cuad-opt-services"
 SECRET_NAME = "cuad-opt-secrets"
+SPLIT_VOLUMES = (
+    "cuad-opt-world-private",
+    "cuad-opt-pdfs",
+    "cuad-opt-train-data",
+    "cuad-opt-artifacts",
+    "cuad-opt-hf-cache",
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,7 +93,16 @@ def main(argv: list[str] | None = None) -> int:
         check=True,
     )
 
-    # 3. Deploy cuad-opt-services.
+    # 3. Ensure split Modal volumes exist before deploying cuad-opt-services.
+    for vol_name in SPLIT_VOLUMES:
+        subprocess.run(
+            ["uv", "run", "modal", "volume", "create", vol_name, *profile_args],
+            cwd=PROJECT_ROOT,
+            env=env,
+            check=False,
+        )
+
+    # 4. Deploy cuad-opt-services.
     print(f"Deploying Modal app `{APP_NAME}`...")
     subprocess.run(
         ["uv", "run", "modal", "deploy", "services/modal_app.py", *profile_args],
@@ -121,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nModal services deployed and {LOCAL_ENV} written (chmod 600).")
     print(f"  Msgboard UI: {msg_env.get('MSGBOARD_URL', '(not configured)')}")
     print(f"  World API:   {world_url}")
+    print("  Data upload: uv run python scripts/prepare_cuad.py --upload-modal")
     return 0
 
 

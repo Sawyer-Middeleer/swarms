@@ -463,3 +463,242 @@ def test_run_py_reuse_run_adopts_world_mode_rejects_mismatch_and_resolves_task_d
     assert meta["min_delta_f1"] == 0.0
     assert meta["world_budget_usd"] == 5.0
     assert meta["spec_path"] == "spec.yaml"
+
+
+def test_prepare_cuad_upload_modal_splits_volumes_and_runs_prepare_train_texts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import csv
+
+    import pymupdf as fitz
+
+    from scripts import prepare_train_texts
+
+    cuad_dir = tmp_path / "raw_cuad"
+    (cuad_dir / "full_contract_pdf").mkdir(parents=True)
+    (cuad_dir / "full_contract_txt").mkdir(parents=True)
+
+    clauses_cfg = {
+        "default_preset": "tiny",
+        "presets": {"tiny": [{"name": "Governing Law", "description": "Law"}]},
+    }
+    cfg_path = tmp_path / "clauses.yaml"
+    cfg_path.write_text(yaml.safe_dump(clauses_cfg), encoding="utf-8")
+
+    with (cuad_dir / "master_clauses.csv").open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=["Filename", "Governing Law"])
+        writer.writeheader()
+        for idx in range(56):
+            name = f"contract_{idx:03d}.pdf"
+            pdf_p = cuad_dir / "full_contract_pdf" / name
+            doc = fitz.open()
+            page = doc.new_page()
+            page.insert_text((72, 72), f"Contract {idx} is governed by Delaware law.")
+            doc.save(str(pdf_p))
+            doc.close()
+            (cuad_dir / "full_contract_txt" / f"contract_{idx:03d}.txt").write_text(
+                f"Contract {idx} is governed by Delaware law.", encoding="utf-8"
+            )
+            writer.writerow({"Filename": name, "Governing Law": "['governed by Delaware law']"})
+
+    data_out = tmp_path / "data_out"
+    task_root = tmp_path / "task"
+    (task_root / "agent-no-llm" / "environment").mkdir(parents=True)
+    (task_root / "agent-no-llm" / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+
+    monkeypatch.setattr(prepare_cuad, "CLAUSES_CONFIG", cfg_path)
+    monkeypatch.setattr(prepare_cuad, "_ensure_downloaded", lambda: cuad_dir)
+    monkeypatch.setattr(prepare_cuad, "DATA_OUT", data_out)
+    monkeypatch.setattr(prepare_cuad, "SAMPLE_TRAIN_OUT", data_out / "sample_train")
+    monkeypatch.setattr(prepare_cuad, "TASK_ROOT", task_root)
+    monkeypatch.setattr(prepare_train_texts, "DATA_DIR", data_out)
+
+    captured_puts: list[tuple[str, list[str], str]] = []
+    created_vols: list[str] = []
+
+    def fake_run(cmd, cwd=None, check=False, **kwargs):
+        if cmd[:4] == ["uv", "run", "modal", "volume"]:
+            op = cmd[4]
+            if op == "create":
+                created_vols.append(cmd[5])
+            elif op == "put":
+                vol_name = cmd[6]
+                src_dir = Path(cmd[7])
+                remote_path = cmd[8]
+                files = sorted(p.relative_to(src_dir).as_posix() for p in src_dir.rglob("*") if p.is_file())
+                captured_puts.append((vol_name, files, remote_path))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(prepare_cuad.subprocess, "run", fake_run)
+
+    rc = prepare_cuad.main(
+        ["--smoke-count", "1", "--dev-count", "2", "--test-count", "2", "--sample-train-count", "2", "--upload-modal"]
+    )
+    assert rc == 0
+    assert (data_out / "train_texts.jsonl").is_file()
+    assert set(created_vols) == {"cuad-opt-world-private", "cuad-opt-pdfs", "cuad-opt-train-data"}
+
+    puts_by_vol = {vol: (files, remote) for vol, files, remote in captured_puts}
+    assert puts_by_vol["cuad-opt-world-private"][1] == "/private_data"
+    priv_files = puts_by_vol["cuad-opt-world-private"][0]
+    assert all(m in priv_files for m in ("dev_manifest.json", "smoke_manifest.json", "test_manifest.json", "train_manifest.json"))
+    assert any(f.startswith("txts/") for f in priv_files)
+    assert not any(f.startswith("pdfs/") for f in priv_files)
+
+    assert puts_by_vol["cuad-opt-pdfs"][1] == "/."
+    assert len(puts_by_vol["cuad-opt-pdfs"][0]) == 56
+
+    assert puts_by_vol["cuad-opt-train-data"][1] == "/."
+    train_files = puts_by_vol["cuad-opt-train-data"][0]
+    assert "train_manifest.json" in train_files
+    assert "train_texts.jsonl" in train_files
+    train_pdfs = [f for f in train_files if f.startswith("pdfs/")]
+    assert len(train_pdfs) == 52
+    assert all(Path(f).name.startswith("train_") for f in train_pdfs)
+    assert not any(f.startswith("txts/") or "dev_" in f or "test_" in f or "smoke_" in f for f in train_files)
+
+
+def test_prepare_train_texts_upload_modal_targets_train_data_vol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pymupdf as fitz
+
+    from scripts import prepare_train_texts
+
+    data_dir = tmp_path / "data"
+    (data_dir / "pdfs").mkdir(parents=True)
+    (data_dir / "txts").mkdir(parents=True)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Sample contract text.")
+    doc.save(str(data_dir / "pdfs" / "train_0000.pdf"))
+    doc.close()
+    (data_dir / "txts" / "train_0000.txt").write_text("Sample contract text.", encoding="utf-8")
+    (data_dir / "train_manifest.json").write_text(
+        json.dumps([{"doc_id": "train_0000", "pdf_rel_path": "pdfs/train_0000.pdf", "txt_rel_path": "txts/train_0000.txt", "gold": {}}]),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(prepare_train_texts, "DATA_DIR", data_dir)
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(prepare_train_texts.subprocess, "run", lambda cmd, **kw: cmds.append(cmd) or SimpleNamespace(returncode=0))
+
+    rc = prepare_train_texts.main(["--upload-modal", "--profile", "devprof"])
+    assert rc == 0
+    assert (data_dir / "train_texts.jsonl").is_file()
+    assert ["uv", "run", "modal", "volume", "create", "cuad-opt-train-data", "--profile", "devprof"] in cmds
+    assert [
+        "uv",
+        "run",
+        "modal",
+        "volume",
+        "put",
+        "--force",
+        "cuad-opt-train-data",
+        str(data_dir / "train_texts.jsonl"),
+        "/train_texts.jsonl",
+        "--profile",
+        "devprof",
+    ] in cmds
+
+
+def test_archive_run_downloads_from_artifacts_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import archive_run
+
+    fake_proj = tmp_path / "cuad_proj"
+    fake_proj.mkdir()
+    monkeypatch.setattr(archive_run, "PROJECT_ROOT", fake_proj)
+    monkeypatch.setattr(
+        archive_run,
+        "load_env",
+        lambda root=None: {
+            "CUAD_WORLD_URL": "https://world.test",
+            "LEGION_WORLD_ADMIN_TOKEN": "a-tok",
+            "MODAL_PROFILE": "myprof",
+        },
+    )
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        data = json.dumps(
+            {
+                "dev_leaderboard": [],
+                "test_leaderboard": [],
+                "artifacts": [{"artifact_name": "clf-v1", "files": ["train.py", "predict.py", "weights.pt"]}],
+                "budget": {"spent_usd": 0.0},
+            }
+        ).encode("utf-8")
+        info = tarfile.TarInfo(name="export.json")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    export_bytes = buf.getvalue()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://world.test/_admin/state":
+            return httpx.Response(200, json={"run_id": "r-arch"})
+        if str(request.url) == "https://world.test/_admin/export":
+            return httpx.Response(200, content=export_bytes)
+        raise AssertionError(f"Unexpected HTTP call: {request.url}")
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.Client
+    monkeypatch.setattr(archive_run.httpx, "Client", lambda **kw: orig_client(transport=transport, **kw))
+
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(archive_run.subprocess, "run", lambda cmd, **kw: cmds.append(cmd) or SimpleNamespace(returncode=0))
+
+    rc = archive_run.main(["r-arch", "--skip-msgboard"])
+    assert rc == 0
+    assert len(cmds) == 2
+    assert cmds[0][:8] == [
+        "uv",
+        "run",
+        "modal",
+        "volume",
+        "get",
+        "cuad-opt-artifacts",
+        "/r-arch/clf-v1/train.py",
+        str(fake_proj / "runs" / "r-arch" / "artifacts_src" / "clf-v1" / "train.py"),
+    ]
+    assert "--profile" in cmds[0] and "myprof" in cmds[0]
+
+
+def test_setup_modal_ensures_split_volumes_before_deploy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import modal
+
+    from scripts import setup_modal
+
+    fake_proj = tmp_path / "cuad_proj"
+    fake_infra = tmp_path / "infra"
+    fake_proj.mkdir()
+    fake_infra.mkdir()
+    msg_env = fake_infra / ".env.msgboard"
+    msg_env.write_text("MSGBOARD_URL=https://mb.test\n", encoding="utf-8")
+
+    monkeypatch.setattr(setup_modal, "PROJECT_ROOT", fake_proj)
+    monkeypatch.setattr(setup_modal, "INFRA_ROOT", fake_infra)
+    monkeypatch.setattr(setup_modal, "MSGBOARD_ENV", msg_env)
+    monkeypatch.setattr(setup_modal, "LOCAL_ENV", fake_proj / ".env.local")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
+
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(setup_modal.subprocess, "run", lambda cmd, **kw: cmds.append(cmd) or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(
+        modal.Cls,
+        "from_name",
+        staticmethod(lambda app, name: lambda: SimpleNamespace(web=SimpleNamespace(get_web_url=lambda: "https://world.modal.run"))),
+    )
+
+    rc = setup_modal.main([])
+    assert rc == 0
+    vol_creates = [c[5] for c in cmds if c[:5] == ["uv", "run", "modal", "volume", "create"]]
+    assert vol_creates == [
+        "cuad-opt-world-private",
+        "cuad-opt-pdfs",
+        "cuad-opt-train-data",
+        "cuad-opt-artifacts",
+        "cuad-opt-hf-cache",
+    ]
+    deploy_idx = next(i for i, c in enumerate(cmds) if c[:4] == ["uv", "run", "modal", "deploy"])
+    last_vol_idx = max(i for i, c in enumerate(cmds) if c[:5] == ["uv", "run", "modal", "volume", "create"])
+    assert last_vol_idx < deploy_idx

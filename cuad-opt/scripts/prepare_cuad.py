@@ -14,18 +14,26 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts import prepare_train_texts  # noqa: E402
+
 RAW_CACHE = PROJECT_ROOT / ".cache" / "cuad_raw"
 DATA_OUT = PROJECT_ROOT / "data"
 TASK_ROOT = PROJECT_ROOT / "task"
 SAMPLE_TRAIN_OUT = DATA_OUT / "sample_train"
 CLAUSES_CONFIG = PROJECT_ROOT / "config" / "clauses.yaml"
-VOL_NAME = "cuad-opt-state"
+WORLD_PRIVATE_VOL_NAME = "cuad-opt-world-private"
+PDFS_VOL_NAME = "cuad-opt-pdfs"
+TRAIN_DATA_VOL_NAME = "cuad-opt-train-data"
 
 
 def sync_sample_train(src_dir: Path, task_root: Path = TASK_ROOT) -> list[Path]:
@@ -263,8 +271,9 @@ def main(argv: list[str] | None = None) -> int:
     synced_task_dirs = sync_sample_train(SAMPLE_TRAIN_OUT, TASK_ROOT)
 
     # Summary stats per clause across dev & train
+    synced_labels = [str(p.relative_to(PROJECT_ROOT)) if p.is_relative_to(PROJECT_ROOT) else str(p) for p in synced_task_dirs]
     print(f"\nSplit sizes: train={len(train_m)}, smoke={len(smoke_m)}, dev={len(dev_m)}, test={len(test_m)}")
-    print(f"Synced sample_train ({len(sample_manifest)} PDFs) -> {[str(p.relative_to(PROJECT_ROOT)) for p in synced_task_dirs]}")
+    print(f"Synced sample_train ({len(sample_manifest)} PDFs) -> {synced_labels}")
     print("Clause positive counts (train / dev / test):")
     for c in clause_names:
         tr_pos = sum(1 for r in train_m if r["gold"][c])
@@ -274,17 +283,83 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.upload_modal:
         profile_args = ["--profile", args.profile] if args.profile else []
-        print(f"\nUploading {DATA_OUT} -> Modal volume `{VOL_NAME}:/data`...")
-        subprocess.run(
-            ["uv", "run", "modal", "volume", "create", VOL_NAME, *profile_args],
-            cwd=PROJECT_ROOT,
-            check=False,
-        )
-        subprocess.run(
-            ["uv", "run", "modal", "volume", "put", "--force", VOL_NAME, str(DATA_OUT), "/data", *profile_args],
-            cwd=PROJECT_ROOT,
-            check=True,
-        )
+        prepare_train_texts.main([])
+        for vol_name in (WORLD_PRIVATE_VOL_NAME, PDFS_VOL_NAME, TRAIN_DATA_VOL_NAME):
+            subprocess.run(
+                ["uv", "run", "modal", "volume", "create", vol_name, *profile_args],
+                cwd=PROJECT_ROOT,
+                check=False,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="cuad-stage-") as tmp:
+            tmp_path = Path(tmp)
+            private_stage = tmp_path / "private_data"
+            private_stage.mkdir(parents=True, exist_ok=True)
+            for fname in ("dev_manifest.json", "smoke_manifest.json", "test_manifest.json", "train_manifest.json"):
+                shutil.copy2(DATA_OUT / fname, private_stage / fname)
+            shutil.copytree(DATA_OUT / "txts", private_stage / "txts")
+            print(f"\nUploading private manifests + txts -> Modal volume `{WORLD_PRIVATE_VOL_NAME}:/private_data`...")
+            subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "modal",
+                    "volume",
+                    "put",
+                    "--force",
+                    WORLD_PRIVATE_VOL_NAME,
+                    str(private_stage),
+                    "/private_data",
+                    *profile_args,
+                ],
+                cwd=PROJECT_ROOT,
+                check=True,
+            )
+
+            print(f"Uploading PDFs -> Modal volume `{PDFS_VOL_NAME}:/.`...")
+            subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "modal",
+                    "volume",
+                    "put",
+                    "--force",
+                    PDFS_VOL_NAME,
+                    str(DATA_OUT / "pdfs"),
+                    "/.",
+                    *profile_args,
+                ],
+                cwd=PROJECT_ROOT,
+                check=True,
+            )
+
+            train_stage = tmp_path / "train_data"
+            (train_stage / "pdfs").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(DATA_OUT / "train_manifest.json", train_stage / "train_manifest.json")
+            shutil.copy2(DATA_OUT / "train_texts.jsonl", train_stage / "train_texts.jsonl")
+            for item in train_m:
+                rel = item["pdf_rel_path"]
+                dst = train_stage / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(DATA_OUT / rel, dst)
+            print(f"Uploading train-only data -> Modal volume `{TRAIN_DATA_VOL_NAME}:/.`...")
+            subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "modal",
+                    "volume",
+                    "put",
+                    "--force",
+                    TRAIN_DATA_VOL_NAME,
+                    str(train_stage),
+                    "/.",
+                    *profile_args,
+                ],
+                cwd=PROJECT_ROOT,
+                check=True,
+            )
         print("Upload complete.")
     return 0
 
