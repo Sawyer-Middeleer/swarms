@@ -27,6 +27,7 @@ from typing import Any
 
 import modal
 
+from services.common import _copy2_force, _rmtree_force, _sqlite_backup
 from services.http_app import (
     OPENROUTER_ALLOWED_PATHS,
     AsyncRWLock,
@@ -51,7 +52,6 @@ from services.pricing import (
     estimate_openrouter_reservation,
     fallback_openrouter_rates,
 )
-from services.world import _copy2_force, _rmtree_force, _sqlite_backup
 
 __all__ = [
     "APP_NAME",
@@ -167,6 +167,7 @@ _base_docling_image = (
     .pip_install("docling>=2.25", "pymupdf>=1.25", "pypdf>=5.0")
     .env(
         {
+            "PYTHONPATH": "/app",
             "HF_HOME": "/vol/hf_cache/huggingface",
             "DOCLING_CACHE_DIR": "/vol/hf_cache/docling",
             "TORCH_HOME": "/vol/hf_cache/torch",
@@ -196,6 +197,7 @@ _base_gpu_ml_image = (
     )
     .env(
         {
+            "PYTHONPATH": "/app",
             "HF_HOME": "/vol/hf_cache/huggingface",
             "TORCH_HOME": "/vol/hf_cache/torch",
             "TOKENIZERS_PARALLELISM": "false",
