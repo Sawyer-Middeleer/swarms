@@ -496,3 +496,316 @@ async def test_msgboard_reset_cleans_up_when_prev_lifespan_aexit_fails(tmp_path:
         assert old_board.closed is True
         assert created_boards["run-2"][1].closed is False
         assert svc._inner_lifespan is not None
+
+
+async def test_msgboard_get_does_not_dirty_and_post_triggers_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    cls = msgboard_app.MsgboardService._get_user_cls()
+    svc = cls.__new__(cls)
+    svc.operator_token = "fbt_operator"
+    svc.vol_root = tmp_path / "vol" / "msgboard"
+    svc.local_root = tmp_path / "local"
+    svc.vol_root.mkdir(parents=True, exist_ok=True)
+    svc.local_root.mkdir(parents=True, exist_ok=True)
+    svc._run_id = "run-dirty"
+    svc._init_snap_state()
+    svc._lock = threading.RLock()
+    svc._rwlock = msgboard_app.AsyncRWLock()
+    svc._inner_lifespan = None
+
+    local_run = svc.local_root / svc._run_id
+    local_run.mkdir(parents=True, exist_ok=True)
+    (local_run / "board.db").write_bytes(b"")
+    svc._board = _FakeBoard(local_run, svc._run_id)
+
+    async def _list_channels(request):
+        return JSONResponse({"channels": []})
+
+    async def _post_msg(request):
+        return JSONResponse({"id": 1}, status_code=201)
+
+    svc._inner = Starlette(
+        routes=[
+            Route("/v1/channels", _list_channels, methods=["GET"]),
+            Route("/v1/channels/1/messages", _post_msg, methods=["POST"]),
+        ]
+    )
+
+    commit_gate = threading.Event()
+    commit_gate.set()
+    snapshot_started = threading.Event()
+    commit_events: list[int] = []
+    commit_done = threading.Event()
+
+    def fake_commit() -> None:
+        snapshot_started.set()
+        commit_gate.wait(timeout=3.0)
+        commit_events.append(len(commit_events) + 1)
+        commit_done.set()
+
+    monkeypatch.setattr(msgboard_app, "state_vol", SimpleNamespace(commit=fake_commit, reload=lambda: None))
+    monkeypatch.setattr(msgboard_app, "_sqlite_backup", lambda src, dst: dst.parent.mkdir(parents=True, exist_ok=True))
+
+    svc._start_snap_thread()
+    try:
+        asgi = msgboard_app.build_msgboard_asgi(
+            svc,
+            ensure_board_fn=lambda *a: None,
+            board_cls=_FakeBoard,
+            create_app_fn=lambda b: svc._inner,
+            commit_fn=fake_commit,
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+            for _ in range(3):
+                r = await client.get("/v1/channels")
+                assert r.status_code == 200
+            await asyncio.sleep(0.05)
+            assert svc._dirty is False
+            assert len(commit_events) == 0
+
+            # First POST marks dirty and triggers exactly 1 snapshot.
+            commit_done.clear()
+            r_post = await client.post("/v1/channels/1/messages", json={"body": "hi"})
+            assert r_post.status_code == 201
+            assert await asyncio.to_thread(commit_done.wait, 2.0)
+            assert len(commit_events) == 1
+            assert svc._dirty is False
+
+            # Concurrent mutation arriving mid-snapshot sets _dirty=True again and triggers a 2nd snapshot.
+            commit_gate.clear()
+            snapshot_started.clear()
+            commit_done.clear()
+            r_post2 = await client.post("/v1/channels/1/messages", json={"body": "second"})
+            assert r_post2.status_code == 201
+            assert await asyncio.to_thread(snapshot_started.wait, 2.0)
+
+            svc._mark_dirty()
+            commit_gate.set()
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while len(commit_events) < 3 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            assert len(commit_events) == 3
+    finally:
+        svc.shutdown()
+    assert not svc._snap_thread.is_alive()
+    assert svc._board is None
+
+
+async def test_msgboard_cross_run_reset_commits_after_active_run_write(tmp_path: Path) -> None:
+    poll_started = asyncio.Event()
+    allow_poll_finish = asyncio.Event()
+    allow_poll_finish.set()
+    svc = _StubMsgboardService(tmp_path, poll_started, allow_poll_finish)
+    svc._inner_lifespan = svc._inner.router.lifespan_context(svc._inner)
+    await svc._inner_lifespan.__aenter__()
+
+    active_at_commit: list[str] = []
+
+    def spy_commit() -> None:
+        marker = svc.vol_root / "active_run.txt"
+        active_at_commit.append(marker.read_text(encoding="utf-8") if marker.exists() else "<missing>")
+
+    asgi = msgboard_app.build_msgboard_asgi(
+        svc,
+        ensure_board_fn=svc._ensure_board,
+        board_cls=svc._make_board,
+        create_app_fn=svc._create_app,
+        commit_fn=spy_commit,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        res = await client.post(
+            "/_admin/reset",
+            headers={"Authorization": f"Bearer {svc.operator_token}"},
+            json={"run_id": "run-2", "wipe": True},
+        )
+        assert res.status_code == 200
+    assert active_at_commit == ["run-2"]
+
+
+def test_msgboard_shutdown_joins_thread_and_skips_clean_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    cls = msgboard_app.MsgboardService._get_user_cls()
+    commits = 0
+
+    def fake_commit() -> None:
+        nonlocal commits
+        commits += 1
+
+    monkeypatch.setattr(msgboard_app, "state_vol", SimpleNamespace(commit=fake_commit, reload=lambda: None))
+    monkeypatch.setattr(msgboard_app, "_sqlite_backup", lambda src, dst: dst.parent.mkdir(parents=True, exist_ok=True))
+
+    # Case 1: Clean shutdown skips commit.
+    svc1 = cls.__new__(cls)
+    svc1.vol_root = tmp_path / "vol1"
+    svc1.local_root = tmp_path / "loc1"
+    svc1._run_id = "r1"
+    (svc1.local_root / "r1").mkdir(parents=True)
+    (svc1.local_root / "r1" / "board.db").write_bytes(b"")
+    svc1._init_snap_state()
+    svc1._lock = threading.RLock()
+    svc1._board = _FakeBoard(svc1.local_root / "r1", "r1")
+    svc1._start_snap_thread()
+    svc1.shutdown()
+    assert not svc1._snap_thread.is_alive()
+    assert commits == 0
+    assert svc1._board is None
+
+    # Case 2: Unflushed dirty state when shutdown triggers flushes once before closing board.
+    svc2 = cls.__new__(cls)
+    svc2.vol_root = tmp_path / "vol2"
+    svc2.local_root = tmp_path / "loc2"
+    svc2._run_id = "r2"
+    (svc2.local_root / "r2").mkdir(parents=True)
+    (svc2.local_root / "r2" / "board.db").write_bytes(b"")
+    svc2._init_snap_state()
+    svc2._lock = threading.RLock()
+    board2 = _FakeBoard(svc2.local_root / "r2", "r2")
+    svc2._board = board2
+    svc2._dirty = True
+    svc2._snap_thread = None
+    svc2.shutdown()
+    assert commits == 1
+    assert board2.closed is True
+    assert svc2._board is None
+
+
+def test_msgboard_service_resource_specs() -> None:
+    import inspect
+
+    from modal._utils.async_utils import synchronizer
+
+    fn = synchronizer._translate_in(msgboard_app.MsgboardService._get_class_service_function())
+    info = fn._function_info
+    autoscaler = inspect.getclosurevars(fn._load).nonlocals["autoscaler_settings"]
+    assert info.cpu == pytest.approx(0.25)
+    assert info.memory_mib == 256
+    assert autoscaler.scaledown_window == 60
+    assert autoscaler.max_containers == 1
+
+
+def test_msgboard_shutdown_retries_inflight_failed_snapshot_before_closing_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from types import SimpleNamespace
+
+    cls = msgboard_app.MsgboardService._get_user_cls()
+    svc = cls.__new__(cls)
+    svc.vol_root = tmp_path / "vol"
+    svc.local_root = tmp_path / "local"
+    svc._run_id = "run-retry"
+    (svc.local_root / svc._run_id).mkdir(parents=True)
+    (svc.local_root / svc._run_id / "board.db").write_bytes(b"")
+    svc._init_snap_state()
+    svc._lock = threading.RLock()
+    board = _FakeBoard(svc.local_root / svc._run_id, svc._run_id)
+    svc._board = board
+
+    first_snap_started = threading.Event()
+    allow_first_snap_finish = threading.Event()
+    commit_calls: list[str] = []
+
+    def flaky_commit() -> None:
+        if not commit_calls:
+            commit_calls.append("fail")
+            first_snap_started.set()
+            assert allow_first_snap_finish.wait(timeout=3.0)
+            raise RuntimeError("transient snapshot commit failure")
+        assert not board.closed, "board closed before shutdown retried failed snapshot"
+        commit_calls.append("ok")
+
+    monkeypatch.setattr(msgboard_app, "state_vol", SimpleNamespace(commit=flaky_commit, reload=lambda: None))
+    monkeypatch.setattr(msgboard_app, "_sqlite_backup", lambda src, dst: dst.parent.mkdir(parents=True, exist_ok=True))
+
+    svc._start_snap_thread()
+    svc._mark_dirty()
+    assert first_snap_started.wait(timeout=2.0)
+
+    shutdown_thread = threading.Thread(target=svc.shutdown)
+    shutdown_thread.start()
+    deadline = time.monotonic() + 2.0
+    while not svc._stop.is_set() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert svc._stop.is_set()
+
+    allow_first_snap_finish.set()
+    shutdown_thread.join(timeout=5.0)
+    assert not shutdown_thread.is_alive()
+    assert not svc._snap_thread.is_alive()
+    assert commit_calls == ["fail", "ok"]
+    assert board.closed is True
+    assert svc._board is None
+    assert svc._dirty is False
+
+
+async def test_msgboard_same_run_reset_rollback_commits_restored_volume_on_lifespan_failure(
+    tmp_path: Path,
+) -> None:
+    poll_started = asyncio.Event()
+    allow_poll_finish = asyncio.Event()
+    allow_poll_finish.set()
+    svc = _StubMsgboardService(tmp_path, poll_started, allow_poll_finish)
+
+    vol_dir = svc.vol_root / "run-1"
+    vol_dir.mkdir(parents=True, exist_ok=True)
+    (vol_dir / "board.db").write_bytes(b"original-board-state")
+    (svc.vol_root / "active_run.txt").write_text("run-1", encoding="utf-8")
+
+    enter_count = 0
+
+    def failing_enter_create_app(board: _FakeBoard) -> Starlette:
+        @asynccontextmanager
+        async def lifespan(app: Starlette):
+            nonlocal enter_count
+            enter_count += 1
+            if enter_count == 2:
+                raise RuntimeError("simulated new_lifespan.__aenter__ failure")
+            yield
+
+        async def activity(request):
+            assert not board.closed
+            return JSONResponse({"ok": True, "board": board.name})
+
+        return Starlette(routes=[Route("/v1/activity", activity, methods=["GET"])], lifespan=lifespan)
+
+    svc._inner = failing_enter_create_app(svc._board)
+    svc._inner_lifespan = svc._inner.router.lifespan_context(svc._inner)
+    await svc._inner_lifespan.__aenter__()
+
+    commit_snapshots: list[tuple[str, bool, bytes | None]] = []
+
+    def spy_commit() -> None:
+        db_file = vol_dir / "board.db"
+        active = (svc.vol_root / "active_run.txt").read_text(encoding="utf-8")
+        commit_snapshots.append((active, db_file.exists(), db_file.read_bytes() if db_file.exists() else None))
+
+    asgi = msgboard_app.build_msgboard_asgi(
+        svc,
+        ensure_board_fn=svc._ensure_board,
+        board_cls=svc._make_board,
+        create_app_fn=failing_enter_create_app,
+        commit_fn=spy_commit,
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        with pytest.raises(RuntimeError, match="simulated new_lifespan.__aenter__ failure"):
+            await client.post(
+                "/_admin/reset",
+                headers={"Authorization": f"Bearer {svc.operator_token}"},
+                json={"run_id": "run-1", "wipe": True},
+            )
+
+        assert commit_snapshots == [
+            ("run-1", False, None),
+            ("run-1", True, b"original-board-state"),
+        ]
+        assert svc._run_id == "run-1"
+        assert svc._board is not None and svc._board.closed is False
+        act = await client.get("/v1/activity")
+        assert act.status_code == 200 and act.json() == {"ok": True, "board": "run-1"}

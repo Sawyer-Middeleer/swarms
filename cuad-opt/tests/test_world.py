@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from legion.world import Agent, ToolError
@@ -69,7 +71,16 @@ def test_world_evaluate_pareto_and_budget_enforcement(tmp_path: Path) -> None:
     def fake_eval(*, repo_tar, docs, clauses, eval_id, eval_token, proxy_base_url, world_base_url, extra_env):
         w = world_box["w"]
         assert w.resolve_eval_token(eval_token) == eval_id
-        w.record_spend(eval_id=eval_id, doc_id=docs[0]["doc_id"], kind="openrouter", model="mini", cost_usd=0.60, prompt_tokens=1000)
+        res_id = w.reserve_budget(0.60)
+        w.settle_spend(
+            res_id,
+            eval_id=eval_id,
+            doc_id=docs[0]["doc_id"],
+            kind="openrouter",
+            model="mini",
+            cost_usd=0.60,
+            prompt_tokens=1000,
+        )
         return [
             DocEvalOutcome(
                 doc_id=docs[0]["doc_id"],
@@ -120,7 +131,9 @@ def test_world_evaluate_pareto_and_budget_enforcement(tmp_path: Path) -> None:
     assert len(world.list_artifacts()["artifacts"]) == 1
 
     # Exceeding budget triggers hard stop.
-    world.record_spend(eval_id="extra", kind="openrouter", model="big", cost_usd=0.50)
+    assert not hasattr(CuadOptWorld, "record_spend")
+    extra_res = world.reserve_budget(0.10)
+    world.settle_spend(extra_res, eval_id="extra", kind="openrouter", model="big", cost_usd=0.50)
     with pytest.raises(BudgetExceededError):
         world.check_budget()
     with pytest.raises(ToolError) as exc_info:
@@ -164,7 +177,9 @@ def test_cold_marginal_cost_ignores_cross_candidate_cache_but_credits_intra_doc_
         idx = w.next_doc_call_index(eval_id, docs[0]["doc_id"])
         assert idx == 1
         # Provider billed $0.005 due to cross-candidate cache, but cold list cost is $0.030.
-        w.record_spend(
+        res_id = w.reserve_budget(0.01)
+        w.settle_spend(
+            res_id,
             eval_id=eval_id,
             doc_id=docs[0]["doc_id"],
             kind="openrouter",
@@ -414,3 +429,366 @@ def test_atomic_budget_reservation_and_threaded_training_cap(tmp_path: Path) -> 
     assert outcomes.count("budget_exceeded") >= 1
     assert world2.budget_summary()["reserved_usd"] == pytest.approx(0.0)
     assert world2.budget_summary()["spent_usd"] <= world2.budget_cap_usd + 1e-6
+
+
+def test_world_strict_mode_indexes_duplicate_id_and_untruncated_pareto(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    _make_fake_data(data_root)
+    clauses = [{"name": "Governing Law", "description": "Governing law"}]
+
+    with pytest.raises(ValueError, match="invalid mode"):
+        CuadOptWorld(
+            work_root=tmp_path / "work_bad",
+            data_root=data_root,
+            artifacts_root=tmp_path / "artifacts_bad",
+            run_id="bad-mode",
+            clauses=clauses,
+            mode="typo_mode",
+        )
+
+    eval_calls = 0
+
+    def counting_eval(*, repo_tar, docs, clauses, eval_id, eval_token, proxy_base_url, world_base_url, extra_env):
+        nonlocal eval_calls
+        eval_calls += 1
+        res_id = world.reserve_budget(0.02)
+        world.settle_spend(res_id, eval_id=eval_id, doc_id=docs[0]["doc_id"], kind="openrouter", model="big", cost_usd=0.02)
+        return [
+            DocEvalOutcome(
+                doc_id=docs[0]["doc_id"],
+                predictions={"Governing Law": ["governed by Delaware law"]},
+                elapsed_s=0.1,
+            )
+        ]
+
+    world = CuadOptWorld(
+        work_root=tmp_path / "work",
+        data_root=data_root,
+        artifacts_root=tmp_path / "artifacts",
+        run_id="pareto-cap-test",
+        clauses=clauses,
+        budget_cap_usd=100.0,
+        eval_runner=counting_eval,
+    )
+    world.seed_from_bundle_bytes(_make_seed_bundle(tmp_path))
+
+    # SQLite indexes exist.
+    with world._connect() as conn:
+        spend_idx = {r["name"] for r in conn.execute("PRAGMA index_list(spend_ledger)").fetchall()}
+        cand_idx = {r["name"] for r in conn.execute("PRAGMA index_list(candidates)").fetchall()}
+    assert "idx_spend_ledger_eval_doc_kind" in spend_idx
+    assert "idx_candidates_split_f1" in cand_idx
+
+    # Pre-eval duplicate explicit_id check fails before invoking eval_runner.
+    world.evaluate_internal(patch="", split="dev", parent_id="main", agent_name="op", note="first", explicit_id="fixed-1")
+    assert eval_calls == 1
+    with pytest.raises(ToolError) as dup_exc:
+        world.evaluate_internal(patch="", split="dev", parent_id="main", agent_name="op", note="dup", explicit_id="fixed-1")
+    assert dup_exc.value.code == "duplicate_candidate_id"
+    assert eval_calls == 1
+
+    # Insert 105 dev candidates: ranks 1..104 have high F1=0.90 and high cost=$10.0,
+    # while rank 105 has lower F1=0.50 and ultra-low cost=$0.01 (so it IS Pareto-optimal!).
+    with world._db_lock, world._connect() as conn:
+        for i in range(104):
+            conn.execute(
+                """
+                INSERT INTO candidates (
+                    candidate_id, ts, agent, parent_id, split, commit_sha, note, n_docs,
+                    combined_f1, presence_f1, span_f1, micro_presence_f1, micro_span_f1,
+                    hallucination_rate, eval_cost_usd, usd_per_1k_docs, p50_s, p95_s,
+                    train_capex_usd, promoted, details_json
+                ) VALUES (?, ?, ?, ?, 'dev', 'sha', '', 1, 0.90, 0.90, 0.90, 0.90, 0.90, 0.0, 0.01, 10.0, 0.1, 0.2, 0.0, 0, '{}')
+                """,
+                (f"expensive-{i:03d}", f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}", "a", "main"),
+            )
+        conn.execute(
+            """
+            INSERT INTO candidates (
+                candidate_id, ts, agent, parent_id, split, commit_sha, note, n_docs,
+                combined_f1, presence_f1, span_f1, micro_presence_f1, micro_span_f1,
+                hallucination_rate, eval_cost_usd, usd_per_1k_docs, p50_s, p95_s,
+                train_capex_usd, promoted, details_json
+            ) VALUES ('cheap-pareto', '2026-01-01T02:00:00', 'a', 'main', 'dev', 'sha', '', 1, 0.50, 0.50, 0.50, 0.50, 0.50, 0.0, 0.001, 0.01, 0.1, 0.2, 0.0, 0, '{}')
+            """
+        )
+
+    top5 = world._list_candidates("dev", limit=5)
+    assert len(top5) == 5
+    status = world.get_status()
+    assert status["dev_candidate_count"] == 106
+    frontier_ids = {r["candidate_id"] for r in status["dev_pareto_frontier"]}
+    assert "cheap-pareto" in frontier_ids
+
+
+def test_atomic_main_promotion_under_concurrent_evaluations(tmp_path: Path) -> None:
+    import threading
+
+    data_root = tmp_path / "data"
+    _make_fake_data(data_root)
+    clauses = [
+        {"name": "Governing Law", "description": "Governing law"},
+        {"name": "Cap On Liability", "description": "Liability cap"},
+    ]
+    from services import world as world_mod
+
+    orig_score = world_mod.score_predictions
+    f1_by_note = {"cand-high": 0.90, "cand-low": 0.60, "cand-mid": 0.75}
+    barrier = threading.Barrier(3)
+
+    def concurrent_eval(*, repo_tar, docs, clauses, eval_id, eval_token, proxy_base_url, world_base_url, extra_env):
+        # Synchronize all 3 workers so they enter the promotion critical section concurrently.
+        barrier.wait(timeout=5.0)
+        return [
+            DocEvalOutcome(
+                doc_id=docs[0]["doc_id"],
+                predictions={"Governing Law": [eval_id], "Cap On Liability": []},
+                elapsed_s=0.1,
+            )
+        ]
+
+    def fake_score(docs, clause_names, **kwargs):
+        cid = docs[0].pred.get("Governing Law", [""])[0]
+        f1 = f1_by_note[cid]
+        return {
+            "n_docs": len(docs),
+            "combined_f1": f1,
+            "presence_f1": f1,
+            "span_f1": f1,
+            "micro_presence_f1": f1,
+            "micro_span_f1": f1,
+            "hallucination_rate": 0.0,
+            "worst_clauses": [],
+            "per_clause": {},
+        }
+
+    world_mod.score_predictions = fake_score
+    try:
+        world = CuadOptWorld(
+            work_root=tmp_path / "work",
+            data_root=data_root,
+            artifacts_root=tmp_path / "artifacts",
+            run_id="atomic-promo",
+            clauses=clauses,
+            budget_cap_usd=10.0,
+            eval_runner=concurrent_eval,
+        )
+        world.seed_from_bundle_bytes(_make_seed_bundle(tmp_path))
+
+        def _submit(idx: int, cid: str) -> dict[str, Any]:
+            patch = (
+                "diff --git a/extract.py b/extract.py\n"
+                "--- a/extract.py\n"
+                "+++ b/extract.py\n"
+                "@@ -1 +1 @@\n"
+                "-VERSION = 1\n"
+                f"+VERSION = {idx + 2}\n"
+            )
+            return world.evaluate_internal(
+                patch=patch,
+                split="dev",
+                parent_id="baseline",
+                agent_name=f"agent-{idx}",
+                note=cid,
+                explicit_id=cid,
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [
+                pool.submit(_submit, 0, "cand-high"),
+                pool.submit(_submit, 1, "cand-low"),
+                pool.submit(_submit, 2, "cand-mid"),
+            ]
+            results = [f.result() for f in futs]
+
+        main_sha = world._head_sha("refs/heads/main")
+        by_id = {r["candidate_id"]: r for r in results}
+        assert main_sha == by_id["cand-high"]["commit_sha"]
+        with world._connect() as conn:
+            promoted_rows = conn.execute(
+                "SELECT candidate_id, commit_sha, combined_f1 FROM candidates WHERE promoted = 1 ORDER BY combined_f1 DESC"
+            ).fetchall()
+        assert promoted_rows
+        assert promoted_rows[0]["commit_sha"] == main_sha
+        assert float(promoted_rows[0]["combined_f1"]) == pytest.approx(0.90)
+    finally:
+        world_mod.score_predictions = orig_score
+
+
+def test_get_repo_bundle_commit_sha_matches_bundle_under_concurrent_main_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    data_root = tmp_path / "data"
+    _make_fake_data(data_root)
+    clauses = [
+        {"name": "Governing Law", "description": "Governing law"},
+        {"name": "Cap On Liability", "description": "Liability cap"},
+    ]
+    from services import world as world_mod
+
+    def noop_eval(*, repo_tar, docs, clauses, eval_id, eval_token, proxy_base_url, world_base_url, extra_env):
+        return [
+            DocEvalOutcome(
+                doc_id=docs[0]["doc_id"],
+                predictions={
+                    "Governing Law": ["governed by Delaware law"],
+                    "Cap On Liability": ["Liability shall not exceed $50,000"],
+                },
+                elapsed_s=0.05,
+            )
+        ]
+
+    world = CuadOptWorld(
+        work_root=tmp_path / "work",
+        data_root=data_root,
+        artifacts_root=tmp_path / "artifacts",
+        run_id="bundle-race-test",
+        clauses=clauses,
+        budget_cap_usd=10.0,
+        eval_runner=noop_eval,
+    )
+    base_sha = world.seed_from_bundle_bytes(_make_seed_bundle(tmp_path))
+
+    # Deterministic TOCTOU test: promote refs/heads/main from a worker thread right after
+    # get_repo_bundle("main") releases _git_lock and before `git bundle create` executes.
+    real_run = subprocess.run
+    injected_promo: dict[str, Any] = {}
+    race_fired = False
+
+    def racing_run(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        nonlocal race_fired
+        if (
+            not race_fired
+            and isinstance(cmd, list)
+            and "bundle" in cmd
+            and "create" in cmd
+            and "refs/heads/main" in cmd
+        ):
+            race_fired = True
+            patch = (
+                "diff --git a/extract.py b/extract.py\n"
+                "--- a/extract.py\n"
+                "+++ b/extract.py\n"
+                "@@ -1 +1 @@\n"
+                "-VERSION = 1\n"
+                "+VERSION = 99\n"
+            )
+
+            def _promote() -> None:
+                injected_promo["res"] = world.evaluate_internal(
+                    patch=patch,
+                    split="dev",
+                    parent_id="baseline",
+                    agent_name="promoter",
+                    note="race-promote",
+                    explicit_id="cand-race-1",
+                )
+
+            t = threading.Thread(target=_promote)
+            t.start()
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(world_mod.subprocess, "run", racing_run)
+    bundle_res = world.get_repo_bundle("main")
+    monkeypatch.undo()
+
+    assert race_fired is True
+    promoted_sha = injected_promo["res"]["commit_sha"]
+    assert promoted_sha != base_sha
+    assert bundle_res["commit_sha"] == promoted_sha
+
+    out_bundle = tmp_path / "race.bundle"
+    out_bundle.write_bytes(base64.b64decode(bundle_res["bundle_b64"]))
+    heads = subprocess.run(
+        ["git", "bundle", "list-heads", str(out_bundle)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    head_map = {line.split(None, 1)[1]: line.split(None, 1)[0] for line in heads if line.strip()}
+    assert head_map["refs/heads/main"] == bundle_res["commit_sha"]
+
+    # Concurrent promotion + get_repo_bundle("main") stress loop: every returned commit_sha
+    # must match `git bundle list-heads` in the accompanying bundle.
+    orig_score = world_mod.score_predictions
+    f1_counter = iter([0.92, 0.94, 0.96, 0.98])
+    f1_lock = threading.Lock()
+
+    def escalating_score(docs, clause_names, **kwargs):
+        with f1_lock:
+            f1 = next(f1_counter, 0.99)
+        return {
+            "n_docs": len(docs),
+            "combined_f1": f1,
+            "presence_f1": f1,
+            "span_f1": f1,
+            "micro_presence_f1": f1,
+            "micro_span_f1": f1,
+            "hallucination_rate": 0.0,
+            "worst_clauses": [],
+            "per_clause": {},
+        }
+
+    world_mod.score_predictions = escalating_score
+    try:
+        stop_readers = threading.Event()
+        mismatches: list[tuple[str, str]] = []
+        bundles_checked = 0
+        check_lock = threading.Lock()
+
+        def _reader(worker_idx: int) -> None:
+            nonlocal bundles_checked
+            i = 0
+            while not stop_readers.is_set():
+                b = world.get_repo_bundle("main")
+                bp = tmp_path / f"stress-{worker_idx}-{i}.bundle"
+                bp.write_bytes(base64.b64decode(b["bundle_b64"]))
+                hp = subprocess.run(
+                    ["git", "bundle", "list-heads", str(bp)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                b_heads = {ln.split(None, 1)[1]: ln.split(None, 1)[0] for ln in hp.stdout.splitlines() if ln.strip()}
+                actual_sha = b_heads["refs/heads/main"]
+                with check_lock:
+                    bundles_checked += 1
+                    if actual_sha != b["commit_sha"]:
+                        mismatches.append((b["commit_sha"], actual_sha))
+                i += 1
+
+        def _promoter(idx: int) -> None:
+            patch = (
+                "diff --git a/extract.py b/extract.py\n"
+                "--- a/extract.py\n"
+                "+++ b/extract.py\n"
+                "@@ -1 +1 @@\n"
+                "-VERSION = 1\n"
+                f"+VERSION = {idx + 200}\n"
+            )
+            world.evaluate_internal(
+                patch=patch,
+                split="dev",
+                parent_id="baseline",
+                agent_name=f"p-{idx}",
+                note=f"promo-{idx}",
+                explicit_id=f"cand-stress-{idx}",
+            )
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            reader_futs = [pool.submit(_reader, r_idx) for r_idx in range(2)]
+            promo_futs = [pool.submit(_promoter, p_idx) for p_idx in range(4)]
+            for f in promo_futs:
+                f.result()
+            stop_readers.set()
+            for f in reader_futs:
+                f.result()
+
+        assert bundles_checked >= 2
+        assert mismatches == []
+    finally:
+        world_mod.score_predictions = orig_score

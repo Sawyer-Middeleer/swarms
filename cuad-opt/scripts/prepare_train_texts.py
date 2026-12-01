@@ -1,7 +1,7 @@
 """Pre-extract PyMuPDF text + page slices + gold labels for all 402 CUAD `train` PDFs.
 
 Writes `data/train_texts.jsonl` (relative to `cuad-opt/`) and optionally uploads it
-to Modal Volume `cuad-opt-state:/data/train_texts.jsonl` so GPU/CPU training jobs load
+to Modal Volume `cuad-opt-train-data:/train_texts.jsonl` so GPU/CPU training jobs load
 all 402 contracts in <1 second.
 """
 
@@ -16,7 +16,7 @@ import pymupdf as fitz
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "data"
-VOL_NAME = "cuad-opt-state"
+TRAIN_DATA_VOL_NAME = "cuad-opt-train-data"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,11 +57,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.upload_modal:
         profile_args = ["--profile", args.profile] if args.profile else []
         subprocess.run(
-            ["uv", "run", "modal", "volume", "put", "--force", VOL_NAME, str(out_path), "/data/train_texts.jsonl", *profile_args],
+            ["uv", "run", "modal", "volume", "create", TRAIN_DATA_VOL_NAME, *profile_args],
+            cwd=PROJECT_ROOT,
+            check=False,
+        )
+        subprocess.run(
+            [
+                "uv",
+                "run",
+                "modal",
+                "volume",
+                "put",
+                "--force",
+                TRAIN_DATA_VOL_NAME,
+                str(out_path),
+                "/train_texts.jsonl",
+                *profile_args,
+            ],
             cwd=PROJECT_ROOT,
             check=True,
         )
-        print("Uploaded /data/train_texts.jsonl to Modal volume.")
+        print(f"Uploaded /train_texts.jsonl to Modal volume `{TRAIN_DATA_VOL_NAME}`.")
     return 0
 
 
