@@ -2,7 +2,7 @@
 
 Replace or extend this baseline using any combination of:
 - TypeSafe Jev discriminative scoring (`ctx.jev_query`)
-- Trained GPU or CPU models on `/vol/data/train_texts.jsonl` (`world.run_training_job` / `ctx.infer_artifact`)
+- Trained GPU or CPU models on `/vol/train_data/train_texts.jsonl` (`world.run_training_job` / `ctx.infer_artifact`)
 - Modal L4 Docling OCR (`ctx.parse_pdf_docling`)
 - Local CPU NLP, regex, retrieval, and multi-model ensembles
 """
@@ -50,7 +50,7 @@ _CLAUSE_KEYWORDS: dict[str, list[str]] = {
 def _read_pdf_text(pdf_path: Path) -> str:
     doc = fitz.open(str(pdf_path))
     try:
-        return "\n\n".join((p.get_text("text") or "").strip() for p in doc if (p.get_text("text") or "").strip())
+        return "\n\n".join(t for p in doc if (t := (p.get_text("text") or "").strip()))
     finally:
         doc.close()
 

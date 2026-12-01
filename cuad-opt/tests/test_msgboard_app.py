@@ -809,3 +809,94 @@ async def test_msgboard_same_run_reset_rollback_commits_restored_volume_on_lifes
         assert svc._board is not None and svc._board.closed is False
         act = await client.get("/v1/activity")
         assert act.status_code == 200 and act.json() == {"ok": True, "board": "run-1"}
+
+
+async def test_msgboard_cross_run_reset_rollback_commits_before_restore_on_lifespan_failure(
+    tmp_path: Path,
+) -> None:
+    poll_started = asyncio.Event()
+    allow_poll_finish = asyncio.Event()
+    allow_poll_finish.set()
+    svc = _StubMsgboardService(tmp_path, poll_started, allow_poll_finish)
+
+    vol_dir = svc.vol_root / "run-1"
+    vol_dir.mkdir(parents=True, exist_ok=True)
+    (vol_dir / "board.db").write_bytes(b"run1-state")
+    (svc.vol_root / "active_run.txt").write_text("run-1", encoding="utf-8")
+
+    created_boards: dict[str, list[_FakeBoard]] = {}
+    orig_make_board = svc._make_board
+
+    def tracked_make_board(local_dir: Path) -> _FakeBoard:
+        board = orig_make_board(local_dir)
+        created_boards.setdefault(svc._run_id, []).append(board)
+        return board
+
+    enter_count = 0
+
+    def failing_enter_create_app(board: _FakeBoard) -> Starlette:
+        @asynccontextmanager
+        async def lifespan(app: Starlette):
+            nonlocal enter_count
+            enter_count += 1
+            if enter_count == 2:
+                raise RuntimeError("simulated new_lifespan.__aenter__ failure")
+            yield
+
+        async def activity(request):
+            assert not board.closed
+            return JSONResponse({"ok": True, "board": board.name})
+
+        return Starlette(routes=[Route("/v1/activity", activity, methods=["GET"])], lifespan=lifespan)
+
+    old_board = svc._board
+    assert old_board is not None
+    svc._inner = failing_enter_create_app(old_board)
+    svc._inner_lifespan = svc._inner.router.lifespan_context(svc._inner)
+    await svc._inner_lifespan.__aenter__()
+
+    committed_active = "run-1"
+    trace: list[tuple[str, str, str]] = []
+    orig_restore_and_open = svc._restore_and_open
+
+    def spy_commit() -> None:
+        nonlocal committed_active
+        committed_active = (svc.vol_root / "active_run.txt").read_text(encoding="utf-8")
+        trace.append(("commit", svc._run_id, committed_active))
+
+    def spy_restore_and_open(ensure_board_fn: Any, board_cls: Any, create_app_fn: Any) -> None:
+        trace.append(("restore_and_open", svc._run_id, committed_active))
+        orig_restore_and_open(ensure_board_fn, board_cls, create_app_fn)
+
+    svc._restore_and_open = spy_restore_and_open  # type: ignore[method-assign]
+
+    asgi = msgboard_app.build_msgboard_asgi(
+        svc,
+        ensure_board_fn=svc._ensure_board,
+        board_cls=tracked_make_board,
+        create_app_fn=failing_enter_create_app,
+        commit_fn=spy_commit,
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://test") as client:
+        with pytest.raises(RuntimeError, match="simulated new_lifespan.__aenter__ failure"):
+            await client.post(
+                "/_admin/reset",
+                headers={"Authorization": f"Bearer {svc.operator_token}"},
+                json={"run_id": "run-2", "wipe": True},
+            )
+
+        assert trace == [
+            ("restore_and_open", "run-2", "run-1"),
+            ("commit", "run-2", "run-2"),
+            ("commit", "run-1", "run-1"),
+            ("restore_and_open", "run-1", "run-1"),
+        ]
+        assert old_board.closed is True
+        assert len(created_boards["run-2"]) == 1
+        assert created_boards["run-2"][0].closed is True
+        assert svc._run_id == "run-1"
+        assert svc._board is not None and svc._board.closed is False
+        assert (svc.vol_root / "active_run.txt").read_text(encoding="utf-8") == "run-1"
+        act = await client.get("/v1/activity")
+        assert act.status_code == 200 and act.json() == {"ok": True, "board": "run-1"}

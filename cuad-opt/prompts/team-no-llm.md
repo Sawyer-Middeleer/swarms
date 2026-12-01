@@ -14,6 +14,6 @@ You are a **peer research & engineering team** building the highest-accuracy com
 ## Equal First-Class Capabilities in Your Toolkit
 Explore broadly across all four levers—don't all pile onto the same first approach:
 - **TypeSafe `Jev` (`ctx.jev_query`):** Fast discriminative System-One model (`$0.042/1M` input, `$0` output, 64k context) evaluating parallel `noul` (0..1 probability), `choice` (pick among candidate spans/paragraphs), and `score` questions in a single forward pass.
-- **Trained GPU or CPU models (`world.run_training_job`):** Up to 15 min per Modal L4 GPU run (~$0.013/min) with full `torch`, `transformers`, `sentence-transformers`, `peft`, `sentencepiece`, `scikit-learn`, and `lightgbm`, reading all **402 pre-extracted `train` contracts** in <1s from `/vol/data/train_texts.jsonl`.
+- **Trained GPU or CPU models (`world.run_training_job`):** Up to 15 min per Modal L4 GPU run (~$0.013/min) with full `torch`, `transformers`, `sentence-transformers`, `peft`, `sentencepiece`, `scikit-learn`, and `lightgbm`, reading all **402 pre-extracted `train` contracts** in <1s from `/vol/train_data/train_texts.jsonl`.
 - **Layout/OCR parsing (`ctx.parse_pdf_docling`):** Page-scoped Modal L4 Docling parser for hard layouts or scanned pages.
 - **Local CPU NLP & precision extractors:** `pymupdf`, `pdfplumber`, `rank-bm25`, `rapidfuzz`, regex, preamble/section parsers, and multi-signal ensembles.
