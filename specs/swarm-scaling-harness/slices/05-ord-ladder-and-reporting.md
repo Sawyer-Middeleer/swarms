@@ -63,7 +63,7 @@ Zero imports of `numpy`, `matplotlib`, `httpx`, or `modal`.
 
 ### Optional Plotting Module: `cuad-opt/scaling/figures.py`
 - Zero top-level imports of `numpy` or `matplotlib` (imported lazily inside `render_scaling_figures(...)`; raises clear `ImportError("Optional plotting dependencies missing. Install with: uv sync --extra analysis")` if absent).
-- Reuses the warm-paper light editorial palette from `scripts/make_report_figures.py` (`BG="#FAF9F6"`, `PANEL="#FFFFFF"`, `INK="#141413"`).
+- Uses a warm-paper light editorial palette (`BG="#FAF9F6"`, `PANEL="#FFFFFF"`, `INK="#141413"`).
 - Generates 4 high-DPI PNGs into `out_dir / "figures"`:
   1. `fig1_equal_budget_ladder_tokens.png` — Hidden-test F1 (`current_main_test_f1`) vs. $\log_2(\text{Agent Total Tokens})$ for $N \in \{1,2,4,8\}$ (seed mean + min/max band) overlaid with dashed dev-selected Independent Best-of-$k$ curves.
   2. `fig2_equal_budget_ladder_usd.png` — Same ladder plotted against $\log_2(\text{Total USD})$ (`agent_usd + world_usd`) to reveal any cache-hit-rate or GPU-spend divergence.

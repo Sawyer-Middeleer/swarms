@@ -423,7 +423,7 @@ def _write_minimal_run_fixture(
             loop_until="12h",
             run_timeout_s=45000,
             spec_path="spec-acc-n1.yaml",
-            task_dir="task/agent-acc-n1",
+            task_dir="task/agent-no-llm",
             stop_reason="budget",
             budget_stop="hard",
             legion_run_dir=f"{run_dir.name}-20261201-120000",

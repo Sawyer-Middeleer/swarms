@@ -57,7 +57,7 @@ def resolve_spec_and_task(
         spec_path = (project_root / name).resolve()
 
     has_msgboard = agents >= 2
-    derived_task_rel = "task/agent-acc-n1" if agents == 1 else "task/agent-no-llm"
+    derived_task_rel = "task/agent-no-llm"
     if mode == "pareto":
         derived_task_rel = "task/agent"
 

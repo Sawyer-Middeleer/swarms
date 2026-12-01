@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-# Warm-paper editorial palette matching `scripts/make_report_figures.py`.
+# Warm-paper editorial palette.
 BG = "#FAF9F6"
 PANEL = "#FFFFFF"
 BORDER = "#E2E0D8"

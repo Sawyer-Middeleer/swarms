@@ -178,7 +178,7 @@ def test_validate_launch_limits_guardrails() -> None:
 def test_resolve_spec_and_task_auto_selects_solo_vs_swarm() -> None:
     spec_n1, task_n1, has_mb_n1 = resolve_spec_and_task(CUAD_ROOT, agents=1, mode="no_llm_accuracy")
     assert spec_n1.name == "spec-acc-n1.yaml"
-    assert task_n1.name == "agent-acc-n1"
+    assert task_n1.name == "agent-no-llm"
     assert has_mb_n1 is False
 
     spec_n4, task_n4, has_mb_n4 = resolve_spec_and_task(CUAD_ROOT, agents=4, mode="no_llm_accuracy")
@@ -225,8 +225,8 @@ def test_run_py_n1_skips_msgboard_copies_legion_events_and_updates_manifest(tmp_
     run_mod = importlib.import_module("scripts.run")
 
     fake_proj = tmp_path / "cuad_proj"
-    (fake_proj / "task" / "agent-acc-n1" / "environment").mkdir(parents=True)
-    (fake_proj / "task" / "agent-acc-n1" / "environment" / "pipeline.bundle").write_bytes(b"SOLO_BUNDLE")
+    (fake_proj / "task" / "agent-no-llm" / "environment").mkdir(parents=True)
+    (fake_proj / "task" / "agent-no-llm" / "environment" / "pipeline.bundle").write_bytes(b"SOLO_BUNDLE")
     (fake_proj / "spec-acc-n1.yaml").write_text(
         (CUAD_ROOT / "spec-acc-n1.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )

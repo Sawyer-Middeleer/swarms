@@ -116,6 +116,9 @@ class AsyncRWLock:
                 cond.notify_all()
 
 
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
 def build_msgboard_asgi(
     service: Any,
     *,
@@ -223,7 +226,6 @@ def build_msgboard_asgi(
                                     service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
                                     new_board = service._board
                                     new_inner = service._inner
-                                    commit_fn()
                                     return new_board, new_inner
                                 except Exception:
                                     cand_board = service._board
@@ -245,6 +247,10 @@ def build_msgboard_asgi(
                                 service._run_id = prev_run
                                 service._board = prev_board
                                 service._snapshot()
+                                snap_cond = getattr(service, "_snap_cond", None)
+                                if snap_cond is not None:
+                                    with snap_cond:
+                                        service._dirty = False
                                 if prev_board is not None:
                                     prev_board.close()
                                     prev_closed = True
@@ -252,6 +258,7 @@ def build_msgboard_asgi(
                                 service._board = new_board
                                 service._inner = new_inner
                                 (service.vol_root / "active_run.txt").write_text(new_run, encoding="utf-8")
+                                commit_fn()
 
                         new_board, new_inner = await asyncio.to_thread(_prepare_new)
                         if prev_lifespan is not None:
@@ -289,6 +296,7 @@ def build_msgboard_asgi(
                                     service._run_id = prev_run
                                     if prev_closed:
                                         (service.vol_root / "active_run.txt").write_text(prev_run, encoding="utf-8")
+                                        commit_fn()
                                         service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
                                     else:
                                         service._board = prev_board
@@ -316,6 +324,10 @@ def build_msgboard_asgi(
                             nonlocal had_vol, had_local, backup_ok, prev_closed
                             with service._lock:
                                 service._snapshot()
+                                snap_cond = getattr(service, "_snap_cond", None)
+                                if snap_cond is not None:
+                                    with snap_cond:
+                                        service._dirty = False
                                 if prev_board is not None:
                                     prev_board.close()
                                     service._board = None
@@ -355,6 +367,7 @@ def build_msgboard_asgi(
                                         shutil.copytree(backup_vol, vol_dir, dirs_exist_ok=True)
                                 service._run_id = prev_run
                                 (service.vol_root / "active_run.txt").write_text(prev_run, encoding="utf-8")
+                                commit_fn()
                                 if prev_closed or service._board is None:
                                     service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
                                 else:
@@ -380,24 +393,60 @@ def build_msgboard_asgi(
                             raise
             await JSONResponse({"ok": True, "run_id": new_run})(scope, receive, send)
             return
-        async with rwlock.reader():
-            inner = service._inner
-            await inner(scope, receive, send)
+        method = str(scope.get("method", "GET")).upper()
+        try:
+            async with rwlock.reader():
+                inner = service._inner
+                await inner(scope, receive, send)
+        finally:
+            if method in _MUTATING_METHODS:
+                mark_dirty = getattr(service, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
 
     return asgi
 
 
 @app.cls(
     image=msgboard_image,
-    cpu=1.0,
-    memory=1024,
+    cpu=0.25,
+    memory=256,
     max_containers=1,
-    scaledown_window=300,
+    scaledown_window=60,
     volumes={"/vol": state_vol},
     secrets=[board_secret],
 )
 @modal.concurrent(max_inputs=100)
 class MsgboardService:
+    def _init_snap_state(self) -> None:
+        self._stop = threading.Event()
+        self._snap_cond = threading.Condition()
+        self._dirty = False
+
+    def _mark_dirty(self) -> None:
+        with self._snap_cond:
+            self._dirty = True
+            self._snap_cond.notify_all()
+
+    def _snap_loop(self) -> None:
+        while True:
+            with self._snap_cond:
+                while not self._dirty and not self._stop.is_set():
+                    self._snap_cond.wait()
+                if self._stop.is_set():
+                    return
+                self._dirty = False
+            ok = self._snapshot()
+            if not ok:
+                with self._snap_cond:
+                    self._dirty = True
+                if not self._stop.is_set():
+                    self._stop.wait(5.0)
+
+    def _start_snap_thread(self) -> None:
+        self._snap_thread = threading.Thread(target=self._snap_loop, daemon=True)
+        self._snap_thread.start()
+
     @modal.enter()
     def startup(self) -> None:
         from msgboard.server import Board, create_app
@@ -409,7 +458,7 @@ class MsgboardService:
         self.vol_root.mkdir(parents=True, exist_ok=True)
         self.local_root.mkdir(parents=True, exist_ok=True)
 
-        self._stop = threading.Event()
+        self._init_snap_state()
         self._lock = threading.RLock()
         self._rwlock = AsyncRWLock()
         self._board: Board | None = None
@@ -418,13 +467,7 @@ class MsgboardService:
         self._run_id = self._read_active_run()
 
         self._restore_and_open(ensure_board, Board, create_app)
-
-        def _snap_loop() -> None:
-            while not self._stop.wait(15.0):
-                self._snapshot()
-
-        self._snap_thread = threading.Thread(target=_snap_loop, daemon=True)
-        self._snap_thread.start()
+        self._start_snap_thread()
 
     def _read_active_run(self) -> str:
         marker = self.vol_root / "active_run.txt"
@@ -447,10 +490,10 @@ class MsgboardService:
         self._board = Board(local_dir)
         self._inner = create_app(self._board)
 
-    def _snapshot(self) -> None:
+    def _snapshot(self) -> bool:
         with self._lock:
             if self._board is None:
-                return
+                return True
             local_dir = self.local_root / self._run_id
             vol_dir = self.vol_root / self._run_id
             try:
@@ -458,13 +501,24 @@ class MsgboardService:
                 if (local_dir / "blobs").exists():
                     shutil.copytree(local_dir / "blobs", vol_dir / "blobs", dirs_exist_ok=True)
                 state_vol.commit()
+                return True
             except Exception as exc:
                 print(f"[msgboard] snapshot failed: {exc}", flush=True)
+                return False
 
     @modal.exit()
     def shutdown(self) -> None:
-        self._stop.set()
-        self._snapshot()
+        with self._snap_cond:
+            self._stop.set()
+            self._snap_cond.notify_all()
+        snap_thread = getattr(self, "_snap_thread", None)
+        if snap_thread is not None and snap_thread.is_alive():
+            snap_thread.join(timeout=10.0)
+        with self._snap_cond:
+            still_dirty = self._dirty
+            self._dirty = False
+        if still_dirty:
+            self._snapshot()
         with self._lock:
             if self._board is not None:
                 self._board.close()

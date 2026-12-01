@@ -1,7 +1,7 @@
 [project]
 name = "cuad-opt"
 version = "0.1.0"
-description = "Modal-backed Legion + Msgboard swarm optimizing CUAD commercial contract extraction along the accuracy-vs-cost Pareto frontier."
+description = "Modal-backed Legion + Msgboard swarm and matched-compute scaling harness optimizing CUAD commercial contract extraction (accuracy & Pareto)."
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",

@@ -26,6 +26,8 @@ from scaling.schemas import RunMeta, load_run_meta, save_run_meta  # noqa: E402
 from scaling.timeline import sum_opt_world_spend_usd  # noqa: E402
 from scripts._common import load_env  # noqa: E402
 
+ARTIFACTS_VOL_NAME = "cuad-opt-artifacts"
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -150,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out_root = run_dir / "artifacts_src"
     out_root.mkdir(parents=True, exist_ok=True)
+    profile_args = ["--profile", env["MODAL_PROFILE"]] if env.get("MODAL_PROFILE") else []
     count = 0
     for a in exp.get("artifacts", []):
         name = a["artifact_name"]
@@ -164,10 +167,11 @@ def main(argv: list[str] | None = None) -> int:
                         "modal",
                         "volume",
                         "get",
-                        "cuad-opt-state",
-                        f"/artifacts/{args.run_id}/{name}/{f}",
+                        ARTIFACTS_VOL_NAME,
+                        f"/{args.run_id}/{name}/{f}",
                         str(dst),
                         "--force",
+                        *profile_args,
                     ],
                     capture_output=True,
                     text=True,

@@ -11,7 +11,7 @@ inference:
   context_window: 1048576
   reasoning_effort: low
 task:
-  path: ./task/agent-acc-n1
+  path: ./task/agent-no-llm
 team_file: ./prompts/team-acc-n1.md
 resources:
   world:

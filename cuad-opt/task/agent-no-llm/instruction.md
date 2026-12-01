@@ -41,7 +41,7 @@ def extract(pdf_path: Path, clauses: list[ClauseSpec], ctx: RuntimeContext) -> d
 ### 2. Modal L4 GPU / CPU Model Training & Inference (`world.run_training_job` + `ctx.infer_artifact`)
 - Up to **15 minutes per L4 GPU job** (`$0.80/hr` ≈ `$0.013/min`, e.g., ~$0.08 for a 6-min GPU run).
 - Pre-installed on the L4 image: `torch`, `transformers`, `sentence-transformers`, `accelerate`, `peft`, `datasets`, `sentencepiece`, `protobuf`, `tiktoken`, `scikit-learn`, `lightgbm`, `pymupdf`, `rank-bm25`, `rapidfuzz`, `joblib`.
-- **Fast pre-extracted `train` data:** Inside `train_script`, read `/vol/data/train_texts.jsonl` (402 JSON lines with `doc_id`, `pdf_text`, `canonical_text`, `pages`, and `gold: {clause_name: [spans...]}` — loads in <1s).
+- **Fast pre-extracted `train` data:** Inside `train_script`, read `/vol/train_data/train_texts.jsonl` (402 JSON lines with `doc_id`, `pdf_text`, `canonical_text`, `pages`, and `gold: {clause_name: [spans...]}` — loads in <1s).
 - Save trained weights/models to `Path(os.environ["CUAD_ARTIFACT_DIR"])`.
 - Load **CPU artifacts** directly in `extract()` from `ctx.artifacts_dir / "<artifact_name>"` ($0 inference cost).
 - For **GPU artifacts**, pass a `predict_script` defining `def predict(artifact_dir: Path, payload: dict) -> dict:` (cache loaded weights in a module-level global dict for warm L4 containers) and call `ctx.infer_artifact("<artifact_name>", payload)` in `extract()`.
