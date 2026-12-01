@@ -154,7 +154,7 @@ def test_prepare_cuad_syncs_sample_train_to_all_task_dirs(tmp_path: Path) -> Non
     (src / "manifest.json").write_text('[{"doc_id": "train_0001"}]', encoding="utf-8")
 
     task_root = tmp_path / "task"
-    for name in ("agent", "agent-no-llm", "agent-acc-n1"):
+    for name in ("agent", "agent-no-llm"):
         env_dir = task_root / name / "environment"
         env_dir.mkdir(parents=True)
         (env_dir / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
@@ -164,43 +164,31 @@ def test_prepare_cuad_syncs_sample_train_to_all_task_dirs(tmp_path: Path) -> Non
         stale.write_text("stale", encoding="utf-8")
 
     synced = prepare_cuad.sync_sample_train(src, task_root)
-    assert len(synced) == 3
-    for name in ("agent", "agent-no-llm", "agent-acc-n1"):
+    assert len(synced) == 2
+    for name in ("agent", "agent-no-llm"):
         dst = task_root / name / "environment" / "sample_train"
         assert (dst / "pdfs" / "train_0001.pdf").is_file()
         assert (dst / "manifest.json").is_file()
         assert not (dst / "stale.txt").exists()
 
 
-def test_make_report_figures_is_portable_and_import_safe(monkeypatch) -> None:
-    # Importing make_report_figures must not create OUT or import matplotlib/numpy.
-    expected_root = Path(__file__).resolve().parents[1]
-    mkdir_calls: list[Path] = []
-    orig_mkdir = Path.mkdir
-
-    def spy_mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
-        mkdir_calls.append(self)
-        return orig_mkdir(self, *args, **kwargs)
-
+def test_scaling_figures_is_import_safe_without_plotting_libs(monkeypatch) -> None:
     class _BlockPlotLibs:
         def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
             if fullname.split(".")[0] in ("matplotlib", "numpy"):
                 raise ImportError(f"blocked at import time: {fullname}")
             return None
 
-    monkeypatch.setattr(Path, "mkdir", spy_mkdir)
     monkeypatch.setattr(sys, "meta_path", [_BlockPlotLibs(), *sys.meta_path])
     for mod_name in [
         m
         for m in list(sys.modules)
-        if m == "scripts.make_report_figures" or m in ("matplotlib", "numpy") or m.startswith(("matplotlib.", "numpy."))
+        if m == "scaling.figures" or m in ("matplotlib", "numpy") or m.startswith(("matplotlib.", "numpy."))
     ]:
         monkeypatch.delitem(sys.modules, mod_name, raising=False)
 
-    mod = importlib.import_module("scripts.make_report_figures")
-    assert mod.ROOT == expected_root
-    assert mod.OUT == expected_root / "reports" / "figures"
-    assert mkdir_calls == []
+    mod = importlib.import_module("scaling.figures")
+    assert hasattr(mod, "render_scaling_figures")
     assert "matplotlib" not in sys.modules
     assert "numpy" not in sys.modules
 
@@ -357,7 +345,7 @@ def test_common_load_env_precedence(tmp_path: Path, monkeypatch) -> None:
 def test_run_py_dry_run_does_not_mutate_bundle_and_rejects_backend_flag(tmp_path: Path, monkeypatch) -> None:
     run_mod = importlib.import_module("scripts.run")
     fake_proj = tmp_path / "cuad_proj"
-    bundle = fake_proj / "task" / "agent-acc-n1" / "environment" / "pipeline.bundle"
+    bundle = fake_proj / "task" / "agent-no-llm" / "environment" / "pipeline.bundle"
     bundle.parent.mkdir(parents=True)
     bundle.write_bytes(b"ORIGINAL_BUNDLE")
     (fake_proj / "spec-acc-n1.yaml").write_text(
@@ -702,3 +690,245 @@ def test_setup_modal_ensures_split_volumes_before_deploy(tmp_path: Path, monkeyp
     deploy_idx = next(i for i, c in enumerate(cmds) if c[:4] == ["uv", "run", "modal", "deploy"])
     last_vol_idx = max(i for i, c in enumerate(cmds) if c[:5] == ["uv", "run", "modal", "volume", "create"])
     assert last_vol_idx < deploy_idx
+
+
+def test_watch_imports_portably_and_prefers_shell_env_over_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    cuad_root = Path(__file__).resolve().parents[1]
+    scripts_dir = (cuad_root / "scripts").resolve()
+    # 1) Direct script execution (`python scripts/watch.py`): cuad_root is absent from sys.path until watch.py inserts it.
+    monkeypatch.setattr(
+        sys,
+        "path",
+        [str(scripts_dir), *[p for p in sys.path if Path(p).resolve() not in (scripts_dir, cuad_root.resolve())]],
+    )
+    direct_spec = importlib.util.spec_from_file_location("watch_direct_mod", scripts_dir / "watch.py")
+    assert direct_spec is not None and direct_spec.loader is not None
+    direct_mod = importlib.util.module_from_spec(direct_spec)
+    direct_spec.loader.exec_module(direct_mod)
+    assert str(cuad_root) in sys.path
+
+    # 2) Module import (`python -m scripts.watch`): works with scripts/ stripped from sys.path.
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if Path(p).resolve() != scripts_dir])
+    sys.modules.pop("scripts.watch", None)
+    watch_mod = importlib.import_module("scripts.watch")
+    importlib.reload(watch_mod)
+
+    swarms_root = tmp_path / "swarms"
+    proj = swarms_root / "cuad-opt"
+    infra = swarms_root / "infra"
+    proj.mkdir(parents=True)
+    infra.mkdir(parents=True)
+    (proj / ".env.local").write_text(
+        "CUAD_WORLD_URL=https://dotenv.example/\nLEGION_WORLD_ADMIN_TOKEN=dotenv-tok\n",
+        encoding="utf-8",
+    )
+    (infra / ".env.msgboard").write_text("CUAD_WORLD_URL=https://msgboard.example/\n", encoding="utf-8")
+
+    monkeypatch.setattr(watch_mod, "PROJECT_ROOT", proj)
+    monkeypatch.setenv("CUAD_WORLD_URL", "https://shell.example/")
+    monkeypatch.delenv("LEGION_WORLD_ADMIN_TOKEN", raising=False)
+
+    world_url, admin_tok = watch_mod._load_world_creds()
+    assert world_url == "https://shell.example"
+    assert admin_tok == "dotenv-tok"
+
+
+def test_watch_fetch_state_only_falls_back_on_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    watch_mod = importlib.import_module("scripts.watch")
+    export_bytes = _make_export_tar_bytes()
+    orig_client = httpx.Client
+
+    for status_code, expect_export in ((200, False), (404, True), (401, False), (500, False), (503, False)):
+        calls: list[str] = []
+
+        def handler(request: httpx.Request, *, code: int = status_code, log: list[str] = calls) -> httpx.Response:
+            log.append(request.url.path)
+            if request.url.path == "/_admin/state":
+                if code == 200:
+                    return httpx.Response(200, json={"run_id": "state-ok", "budget": {"spent_usd": 1.0, "budget_cap_usd": 15.0}})
+                return httpx.Response(code, json={"ok": False})
+            if request.url.path == "/_admin/export":
+                return httpx.Response(200, content=export_bytes)
+            raise AssertionError(f"Unexpected path: {request.url.path}")
+
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(watch_mod.httpx, "Client", lambda *, _t=transport, **kw: orig_client(transport=_t, **kw))
+
+        if status_code in (200, 404):
+            state = watch_mod._fetch_state("https://world.test", "tok")
+            if status_code == 200:
+                assert state["run_id"] == "state-ok"
+                assert calls == ["/_admin/state"]
+            else:
+                assert state["budget"]["budget_cap_usd"] == 5.0
+                assert calls == ["/_admin/state", "/_admin/export"]
+        else:
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                watch_mod._fetch_state("https://world.test", "tok")
+            assert exc_info.value.response.status_code == status_code
+            assert calls == ["/_admin/state"]
+            assert expect_export is False
+
+
+def test_watch_create_web_app_and_dashboard_reset_clearing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    watch_mod = importlib.import_module("scripts.watch")
+    monkeypatch.setattr(watch_mod, "_load_world_creds", lambda: ("https://world.test", "a-tok"))
+    monkeypatch.setattr(
+        watch_mod,
+        "_fetch_state",
+        lambda url, tok: {
+            "run_id": "run-live-1",
+            "mode": "no_llm_accuracy",
+            "budget": {"spent_usd": 0.0, "budget_cap_usd": 15.0},
+            "dev_leaderboard": [],
+            "candidates": [],
+            "artifacts": [],
+        },
+    )
+
+    client = TestClient(watch_mod._create_web_app())
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert "cuad-opt Live Dashboard" in r_index.text
+
+    r_state = client.get("/api/state")
+    assert r_state.status_code == 200
+    assert r_state.json()["run_id"] == "run-live-1"
+
+    html = watch_mod._DASHBOARD_HTML
+    assert "((b.spent_usd || 0) / Math.max(0.01, b.budget_cap_usd || 0))" in html
+    # Verify reset clearing when dev, pareto, arts, or smokes arrays become empty.
+    dev_reset_tail = html.split("if(dev.length){", 1)[1].split("const smokeCount", 1)[0]
+    assert "} else {" in dev_reset_tail
+    for elem_id in ("best-f1", "best-f1-sub", "c3-label", "best-cost", "best-cost-sub"):
+        assert f"getElementById('{elem_id}').textContent = " in dev_reset_tail.rsplit("} else {", 1)[1]
+    assert "if(pareto.length){" in dev_reset_tail
+    pareto_tail = dev_reset_tail.split("if(pareto.length){", 1)[1]
+    assert "getElementById('best-cost').textContent = '-'" in pareto_tail
+    assert "getElementById('best-cost-sub').textContent = '-'" in pareto_tail
+
+    art_block = html.split("if(arts.length){", 1)[1].split("const smokes =", 1)[0]
+    assert "artCard.style.display = 'none';" in art_block
+    assert "getElementById('art-body').innerHTML = '';" in art_block
+
+    smoke_block = html.split("if(smokes.length){", 1)[1].split("} catch(e){", 1)[0]
+    assert "smokeCard.style.display = 'none';" in smoke_block
+    assert "getElementById('smoke-body').innerHTML = '';" in smoke_block
+
+
+def test_run_baseline_defaults_match_accuracy_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_proj = tmp_path / "cuad_proj"
+    fake_proj.mkdir()
+    bundle = fake_proj / "pipeline.bundle"
+    bundle.write_bytes(b"BUNDLE")
+
+    monkeypatch.setattr(run_baseline, "PROJECT_ROOT", fake_proj)
+    monkeypatch.setattr(run_baseline, "ensure_pipeline_bundle", lambda out_path, ref="HEAD": "abc1234567")
+    monkeypatch.setattr(
+        run_baseline,
+        "load_env",
+        lambda root=None: {"CUAD_WORLD_URL": "https://world.test", "LEGION_WORLD_ADMIN_TOKEN": "a-tok"},
+    )
+
+    reset_params: dict[str, str] = {}
+    eval_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/_admin/reset":
+            reset_params.update(dict(request.url.params))
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path == "/_admin/eval_split":
+            payload = json.loads(request.content.decode("utf-8"))
+            eval_payloads.append(payload)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": {
+                        "candidate_id": payload["candidate_id"],
+                        "combined_f1": 0.45,
+                        "presence_f1": 0.50,
+                        "span_f1": 0.40,
+                        "hallucination_rate": 0.0,
+                        "eval_cost_usd": 0.0,
+                        "usd_per_1k_docs": 0.0,
+                        "p50_s": 0.1,
+                        "p95_s": 0.2,
+                        "error_count": 0,
+                        "worst_clauses": [],
+                        "budget": {"remaining_usd": 15.0},
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected call: {request.method} {request.url}")
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.Client
+    monkeypatch.setattr(run_baseline.httpx, "Client", lambda **kw: orig_client(transport=transport, **kw))
+
+    rc = run_baseline.main(["--run-id", "base-defaults", "--bundle-out", str(bundle)])
+    assert rc == 0
+    assert reset_params["mode"] == "no_llm_accuracy"
+    assert reset_params["min_delta_f1"] == "0.005"
+    assert reset_params["budget_cap_usd"] == "15.0"
+    assert [p["candidate_id"] for p in eval_payloads] == ["baseline-v0"]
+
+
+def test_extract_read_pdf_text_reads_each_page_once_and_skips_blank_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pymupdf as fitz
+
+    monkeypatch.setitem(sys.modules, "rank_bm25", SimpleNamespace(BM25Okapi=object))
+    pipeline_pkg_root = Path(__file__).resolve().parents[1] / "pipeline"
+    if str(pipeline_pkg_root) not in sys.path:
+        monkeypatch.syspath_prepend(str(pipeline_pkg_root))
+    sys.modules.pop("cuad_pipeline.extract", None)
+    extract_mod = importlib.import_module("cuad_pipeline.extract")
+
+    pdf_path = tmp_path / "sample.pdf"
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "Page one contract header")
+    doc.new_page()  # blank page
+    doc.new_page().insert_text((72, 72), "Page three governing law")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    real_open = fitz.open
+    page_calls: list[int] = []
+    closed = {"flag": False}
+
+    class _CountingPage:
+        def __init__(self, page: Any, idx: int) -> None:
+            self._page = page
+            self._idx = idx
+
+        def get_text(self, mode: str = "text") -> str:
+            assert mode == "text"
+            page_calls.append(self._idx)
+            return self._page.get_text(mode)
+
+    class _CountingDoc:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __iter__(self):
+            for idx, page in enumerate(self._inner):
+                yield _CountingPage(page, idx)
+
+        def close(self) -> None:
+            closed["flag"] = True
+            self._inner.close()
+
+    monkeypatch.setattr(extract_mod.fitz, "open", lambda path: _CountingDoc(real_open(path)))
+
+    out = extract_mod._read_pdf_text(pdf_path)
+    assert page_calls == [0, 1, 2]
+    assert closed["flag"] is True
+    assert out == "Page one contract header\n\nPage three governing law"

@@ -1,8 +1,8 @@
 """Seed cuad-opt World with the v0 pipeline and run baseline anchor evaluation(s) on `dev`.
 
 Usage:
-    uv run python scripts/run_baseline.py --world-budget 5.0
-    uv run python scripts/run_baseline.py --world-budget 5.0 --second-model google/gemini-2.5-flash
+    uv run python scripts/run_baseline.py
+    uv run python scripts/run_baseline.py --mode pareto --world-budget 5.0 --min-delta-f1 0.0 --second-model google/gemini-2.5-flash
 """
 
 from __future__ import annotations
@@ -46,9 +46,9 @@ def _print_result(label: str, res: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Seed cuad-opt World and run baseline anchor(s).")
     parser.add_argument("--run-id", default="", help="Optional run slug")
-    parser.add_argument("--world-budget", type=float, default=5.0, help="Total World USD budget cap")
-    parser.add_argument("--mode", choices=("pareto", "accuracy", "no_llm_accuracy"), default="pareto")
-    parser.add_argument("--min-delta-f1", type=float, default=0.0, help="Minimum dev combined_f1 gain over main required to promote & wake peers")
+    parser.add_argument("--world-budget", type=float, default=15.0, help="Total World USD budget cap")
+    parser.add_argument("--mode", choices=("pareto", "accuracy", "no_llm_accuracy"), default="no_llm_accuracy")
+    parser.add_argument("--min-delta-f1", type=float, default=0.005, help="Minimum dev combined_f1 gain over main required to promote & wake peers")
     parser.add_argument("--pipeline-ref", default="HEAD", help="Git ref in pipeline/ to seed")
     parser.add_argument("--bundle-out", type=Path, default=TASK_BUNDLE, help="Where to write pipeline.bundle")
     parser.add_argument("--split", choices=("smoke", "dev"), default="dev")
@@ -152,8 +152,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"\nBaseline saved to {run_dir / 'baseline.json'}")
     print(f"Remaining World budget: ${saved[-1]['budget']['remaining_usd']:.4f} / ${args.world_budget:.2f}")
-    print("To launch the 5-agent swarm on top of this baseline:")
-    print(f"  uv run python scripts/run.py --reuse-run {run_id} --agents 5 --loop-until 30m")
+    print("To launch the 4-agent swarm on top of this baseline:")
+    print(f"  uv run python scripts/run.py --reuse-run {run_id} --agents 4 --loop-until 12h")
     return 0
 
 

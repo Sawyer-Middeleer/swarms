@@ -16,25 +16,23 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import os
+import sys
 import tarfile
 import time
 from pathlib import Path
 
 import httpx
-from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-LOCAL_ENV = PROJECT_ROOT / ".env.local"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts._common import load_env  # noqa: E402
 
 
 def _load_world_creds() -> tuple[str, str]:
-    env = dict(os.environ)
-    if LOCAL_ENV.is_file():
-        for k, v in dotenv_values(LOCAL_ENV).items():
-            if v is not None and v.strip():
-                env[k] = v.strip()
-    return env["CUAD_WORLD_URL"].rstrip("/"), env["LEGION_WORLD_ADMIN_TOKEN"]
+    env = load_env(PROJECT_ROOT, include_msgboard=False)
+    return env["CUAD_WORLD_URL"].strip().rstrip("/"), env["LEGION_WORLD_ADMIN_TOKEN"].strip()
 
 
 def _fetch_state(world_url: str, admin_token: str) -> dict:
@@ -43,10 +41,14 @@ def _fetch_state(world_url: str, admin_token: str) -> dict:
         r = client.get(f"{world_url}/_admin/state", headers=headers)
         if r.status_code == 200:
             return r.json()
+        if r.status_code != 404:
+            r.raise_for_status()
         r = client.get(f"{world_url}/_admin/export", headers=headers)
         r.raise_for_status()
         with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:gz") as tar:
-            return json.loads(tar.extractfile("export.json").read().decode("utf-8"))
+            tf = tar.extractfile("export.json")
+            assert tf is not None
+            return json.loads(tf.read().decode("utf-8"))
 
 
 def _render_text(state: dict) -> str:
@@ -319,7 +321,7 @@ async function refresh(){
     const allCands = s.candidates || [];
     const arts = s.artifacts || [];
     const isAcc = s.mode === 'accuracy' || s.mode === 'no_llm_accuracy' || String(s.run_id || '').includes('no-llm') || String(s.run_id || '').includes('acc-');
-    const pct = Math.min(100, (b.spent_usd / Math.max(0.01, b.budget_cap_usd)) * 100);
+    const pct = Math.min(100, ((b.spent_usd || 0) / Math.max(0.01, b.budget_cap_usd || 0)) * 100);
 
     document.getElementById('page-title').textContent = isAcc ? 'cuad-opt Live Accuracy Dashboard' : 'cuad-opt Live Pareto Dashboard';
     document.getElementById('status').textContent = `Run ${s.run_id} · Updated ${new Date().toLocaleTimeString()} (auto-refreshes every 10s)`;
@@ -349,8 +351,17 @@ async function refresh(){
           const cheap = [...pareto].sort((a,b)=>a.usd_per_1k_docs-b.usd_per_1k_docs)[0];
           document.getElementById('best-cost').textContent = `$${cheap.usd_per_1k_docs.toFixed(2)}`;
           document.getElementById('best-cost-sub').textContent = `${cheap.agent} · F1 ${cheap.combined_f1.toFixed(4)} · p95 ${cheap.p95_s.toFixed(1)}s`;
+        } else {
+          document.getElementById('best-cost').textContent = '-';
+          document.getElementById('best-cost-sub').textContent = '-';
         }
       }
+    } else {
+      document.getElementById('best-f1').textContent = '-';
+      document.getElementById('best-f1-sub').textContent = '-';
+      document.getElementById('c3-label').textContent = isAcc ? '#1 Presence / Span F1' : 'Cheapest Pareto ($/1k docs)';
+      document.getElementById('best-cost').textContent = '-';
+      document.getElementById('best-cost-sub').textContent = '-';
     }
 
     const smokeCount = allCands.filter(c=>c.split==='smoke').length;
@@ -377,6 +388,9 @@ async function refresh(){
       document.getElementById('art-body').innerHTML = arts.map(a => `<tr>
         <td>${esc(a.artifact_name)}</td><td>${esc(a.agent)}</td><td>${a.use_gpu?'L4 GPU':'CPU'}</td>
         <td>$${a.train_cost_usd.toFixed(4)}</td><td>${a.elapsed_s.toFixed(1)}s</td><td>${esc(a.note)}</td></tr>`).join('');
+    } else {
+      artCard.style.display = 'none';
+      document.getElementById('art-body').innerHTML = '';
     }
     const smokes = allCands.filter(c=>c.split==='smoke').slice(-8).reverse();
     const smokeCard = document.getElementById('smoke-card');
@@ -388,6 +402,7 @@ async function refresh(){
         <td>$${c.usd_per_1k_docs.toFixed(2)}</td><td>${c.p95_s.toFixed(1)}</td><td>${esc(c.note)}</td></tr>`).join('');
     } else {
       smokeCard.style.display = 'none';
+      document.getElementById('smoke-body').innerHTML = '';
     }
   } catch(e){
     document.getElementById('status').textContent = 'Refresh error: ' + e;
@@ -401,8 +416,7 @@ setInterval(refresh, 10000);
 """
 
 
-def _serve_web(port: int) -> int:
-    import uvicorn
+def _create_web_app():
     from fastapi import FastAPI
     from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -417,6 +431,13 @@ def _serve_web(port: int) -> int:
         world_url, admin_token = _load_world_creds()
         return JSONResponse(_fetch_state(world_url, admin_token))
 
+    return app
+
+
+def _serve_web(port: int) -> int:
+    import uvicorn
+
+    app = _create_web_app()
     print(f"Serving live cuad-opt dashboard at http://127.0.0.1:{port}", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
     return 0

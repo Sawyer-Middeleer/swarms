@@ -296,8 +296,8 @@ def build_msgboard_asgi(
                                     service._run_id = prev_run
                                     if prev_closed:
                                         (service.vol_root / "active_run.txt").write_text(prev_run, encoding="utf-8")
-                                        service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
                                         commit_fn()
+                                        service._restore_and_open(ensure_board_fn, board_cls, create_app_fn)
                                     else:
                                         service._board = prev_board
                                         service._inner = prev_inner

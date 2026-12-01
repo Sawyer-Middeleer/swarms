@@ -18,7 +18,7 @@ Push the **`(combined_f1, usd_per_1k_docs)` Pareto frontier** meaningfully furth
 1. **Page/paragraph retrieval & filtering:** Use `pymupdf` + `rank_bm25` / regex / embeddings to send only the relevant candidate pages or paragraphs per clause (slashing input tokens 70–85%).
 2. **Clause-level model cascades:** Extract easy metadata (`Parties`, dates, `Governing Law`) with regex or ultra-cheap models (`flash-lite` / `inkling-2-mini`) and escalate *only* hard risk clauses (`Uncapped Liability`, `Cap On Liability`, `Change Of Control`, `Exclusivity`) or uncertain docs to stronger models.
 3. **Scanned PDF / OCR recovery:** Detect low-text / image-only PDFs where `pymupdf` returns near-empty text and call `ctx.parse_pdf_docling(pdf_path, pages=[...])` selectively on Modal L4 GPU.
-4. **Trained CPU or L4 GPU models (`world.run_training_job`):** Train a `LightGBM`/TF-IDF or `ModernBERT`/`DeBERTa` page/paragraph router or clause classifier on the full 402-PDF `/data/train` corpus and use it inside `extract()`.
+4. **Trained CPU or L4 GPU models (`world.run_training_job`):** Train a `LightGBM`/TF-IDF or `ModernBERT`/`DeBERTa` page/paragraph router or clause classifier on the full 402-PDF `/vol/train_data/train_texts.jsonl` corpus and use it inside `extract()`.
 
 ## Budget Discipline
 - Test locally on `/workspace/data/sample_train/` first, run cheap `split="smoke"` (8 docs) checks before spending on `split="dev"` (40 docs), and avoid blind full-doc calls to expensive `$20+/1k` reasoning models.
