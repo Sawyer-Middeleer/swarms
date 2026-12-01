@@ -57,7 +57,7 @@ Zero imports of `numpy`, `matplotlib`, `httpx`, or `modal`.
   - Runs `build_run_timeline` (Slice 3) + `analyze_run_diagnostics` (Slice 4) per run.
   - Runs `bootstrap_ord_comparison` on primary axis `agent_total_tokens` AND sensitivity axes `agent_usd` and `total_usd`.
   - Runs `compute_milestones`, Equal-Budget Ladder summary at shared budget checkpoints, and per-$N$ diagnostic aggregates.
-  - Emits explicit `preflight_warnings` for any run with `stop_reason != "budget"`, `world_budget_exhausted == True`, `budget_overshoot_ratio > 1.15`, `not checksum_ok`, or `clock_skew_warning`.
+  - Emits explicit `preflight_warnings` for any run with `stop_reason != "budget"`, `world_budget_exhausted == True`, `budget_overshoot_ratio > 1.15`, `not checksum_ok`, `clock_skew_warning`, or mixed `backend` values (`local` + `modal`) within the same sweep.
 - `render_report_markdown(report: dict[str, Any]) -> str`:
   - Clean GitHub-flavored Markdown with 5 structured sections: (1) Run Integrity & Stop-Reason Audit, (2) Toby Ord $\lambda$ & Coordination Gain (90% CIs, Token + USD sensitivity), (3) Equal-Budget Ladder (Swarm vs. Dev-Selected Independent Best-of-$k$), (4) Hidden-Test F1 Milestones (Speedup & Compute Multiplier), (5) Structural Diagnostics (Cross-Agent Lineage & Causal-DAG / Main EvoTrace Cycling).
 

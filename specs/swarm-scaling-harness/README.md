@@ -4,15 +4,15 @@
 
 You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawyer-Middeleer/swarms`.
 
-- **Status:** Ready to implement (0 of 5 slices landed).
+- **Status:** Ready to implement (0 of 6 slices landed).
 - **Last updated:** 2026-12-01
 - **Exact next pickup point:** Start at **[Slice 1 — Contracts, Parameterized Specs & Launch/Archive Seams](slices/01-launch-archive-and-contracts.md)** on a new feature branch off `main`.
 - **Active constraints & warnings:**
-  - **Zero `services/` or `legion/` edits required.** `cuad-opt/services/` is baked into Modal container images (`services/modal_app.py:320-325`); keep all new offline library code inside `cuad-opt/scaling/` so Modal images never rebuild or drift.
+  - **Zero `services/` or `legion/` edits required.** `cuad-opt/services/` is baked into Modal container images (`services/modal_app.py:320-325`); keep offline analysis in `cuad-opt/scaling/` and the optional local execution server in `cuad-opt/local_backend/` so Modal images never rebuild or drift.
   - **Hard cutover (no legacy shims).** The new timeline and scaling-analysis modules require the v1 sweep schema (`run_meta.json`, `legion_run.json`, `legion_events.jsonl`, `events.jsonl`, `export.json`, `pipeline.bundle`, `test_trajectory.json`) and fail fast with explicit errors on missing files or invalid schema versions.
   - **Pure stdlib core.** Everything under `cuad-opt/scaling/` except `scaling/figures.py` MUST import zero third-party plotting/numerical libraries (`numpy`, `matplotlib`). Optional plotting lives behind `[project.optional-dependencies] analysis = ["numpy>=1.26", "matplotlib>=3.9"]`.
   - **Humans merge.** Land each slice (or coherent PR group) on a branch via PR; never commit directly to `main`.
-  - **Keep CI green:** `uv run --frozen --extra dev ruff check ..` and `PYTHONPATH=".:../legion/src" uv run --frozen --extra dev pytest -v <affected tests>` (run the full `pytest -v` suite once when all 5 slices finish).
+  - **Keep CI green:** `uv run --frozen --extra dev ruff check ..` and `PYTHONPATH=".:../legion/src" uv run --frozen --extra dev pytest -v <affected tests>` (run the full `pytest -v` suite once when all slices finish).
 
 ### Global TODO Checklist
 
@@ -21,6 +21,7 @@ You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawy
 - [ ] **Slice 3** (`slices/03-token-cost-timeline.md`) — Add `scaling/timeline.py` with exact `legion/controller/health.py` & `prices.py` token/cost parity (pinned by CI parity test), sub-turn `[turn_started, turn_ended]` proration, `spend_ledger` World spend excluding post-run `test-*` rows, and `current_main_test_f1(t)` incumbent trajectories.
 - [ ] **Slice 4** (`slices/04-trajectory-diagnostics.md`) — Add `scaling/diagnostics.py` computing dual-channel cross-agent lineage (git ancestry + trained-artifact references) and causal-DAG + linear-`main` EvoTrace code-cycling rates from `export.json` + `pipeline.bundle`.
 - [ ] **Slice 5** (`slices/05-ord-ladder-and-reporting.md`) — Add `scaling/ord_ladder.py` (anti-leakage dev-selected Independent Best-of-$k$, pure-stdlib 3×3 OLS Ord $\lambda$, paired stratified seed-cluster bootstrap 90% CIs, censored F1 milestones), `scaling/report.py`, `scaling/figures.py`, and `scripts/analyze_scaling.py`.
+- [ ] **Slice 6** (`slices/06-local-execution-backend.md`) — Add optional `--backend local` execution (`local_backend/` + `scripts/local_stack.py` + `spec-*-local.yaml`: Docker sandboxes + local Msgboard + local CPU/RTX-GPU World server) so sweeps can run locally for \$0 Modal spend (OpenRouter + TypeSafe `Jev` APIs only) while keeping `--backend modal` intact.
 
 > **Handoff instruction:** Before ending your pass, update the **Status**, **Last updated**, **Exact next pickup point**, and **Global TODO Checklist** above with the exact commit/PR state and any newly discovered edge cases.
 
@@ -99,7 +100,8 @@ cuad-opt/
 | Step curves, Independent Best-of-$k$, Ord OLS, bootstrap | `scaling/ord_ladder.py` | 100% pure stdlib; zero `numpy`/`matplotlib` imports. |
 | Sweep report JSON/Markdown rendering | `scaling/report.py` | Single source of truth for all reported tables & integrity audits. |
 | Matplotlib PNG chart generation | `scaling/figures.py` | Lazy imports inside functions; only imported when `--figures` is passed. |
-| Remote Modal World, proxy, eval & GPU workers | `services/` | **Untouched** by this spec. |
+| Optional local World + Msgboard + Docker workers | `local_backend/` + `scripts/local_stack.py` | Zero edits to `services/`; reuses `build_world_asgi` & `build_msgboard_asgi` with GPU lock. |
+| Remote Modal World, proxy, eval & GPU workers | `services/` | **Untouched** by this spec (`--backend modal` remains default). |
 
 ---
 
@@ -113,6 +115,7 @@ flowchart LR
     S1 --> S4["Slice 4: Trajectory Diagnostics"]
     S3 --> S5["Slice 5: Ord Lambda, Ladder & Reports"]
     S4 --> S5
+    S1 --> S6["Slice 6: Optional Local Execution Backend"]
 ```
 
 | Slice | Unlocks | Human-Runnable Checkpoint |
@@ -122,6 +125,7 @@ flowchart LR
 | **[03 — Token & Cost Timeline](slices/03-token-cost-timeline.md)** | Verified turn-level token/USD/World timeline + incumbent `current_main_test_f1(t)` | Parity pytest against `legion.controller.health` + CLI/API dump on first run |
 | **[04 — Trajectory Diagnostics](slices/04-trajectory-diagnostics.md)** | Dual-channel cross-agent lineage & causal-DAG/main EvoTrace code-cycling metrics | Synthetic multi-agent git-bundle test + offline run inspection |
 | **[05 — Ord $\lambda$ & Reporting](slices/05-ord-ladder-and-reporting.md)** | Full Equal-Budget Ladder, $\lambda_{\text{swarm}}$, $\lambda_{\text{indep}}$, $\Delta\lambda$ (90% CIs), milestones, MD/JSON + optional PNGs | `uv run python scripts/analyze_scaling.py --manifest <path> --out-dir <dir> [--figures]` |
+| **[06 — Local Execution Backend](slices/06-local-execution-backend.md)** | Optional `--backend local` (Docker sandboxes + local Msgboard + local CPU/RTX-GPU World, \$0 Modal) alongside `--backend modal` | `uv run python scripts/local_stack.py up` + `scripts/run.py --backend local --agents 1 --dry-run` |
 
 ---
 

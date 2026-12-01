@@ -47,7 +47,7 @@ Fixes five real harness hazards before any live sweep money is spent:
   - Exceptions: `ScalingSchemaError(ValueError)`, `MissingRunArtifactError(FileNotFoundError)`.
   - `REQUIRED_RUN_FILES: tuple[str, ...] = ("run_meta.json", "legion_run.json", "legion_events.jsonl", "events.jsonl", "export.json", "pipeline.bundle", "test_trajectory.json")`
   - Frozen dataclasses with strict `.to_dict()` / `.from_dict(data)` and `load_*()` / `save_*_atomic()` helpers:
-    - `RunMeta`: `schema_version`, `run_id`, `agents`, `seed`, `mode`, `min_delta_f1`, `budget_usd`, `world_budget_usd`, `trial_hours`, `agent_max_turns`, `loop_until`, `run_timeout_s`, `spec_path`, `task_dir`, `stop_reason`, `budget_stop`, `legion_run_dir`, `started_at`, `ended_at`, `elapsed_seconds`, `exit_code`, `world_spent_at_exit_usd`, `world_budget_exhausted`.
+    - `RunMeta`: `schema_version`, `run_id`, `backend` (`Literal["modal", "local"]`, default `"modal"`), `agents`, `seed`, `mode`, `min_delta_f1`, `budget_usd`, `world_budget_usd`, `trial_hours`, `agent_max_turns`, `loop_until`, `run_timeout_s`, `spec_path`, `task_dir`, `stop_reason`, `budget_stop`, `legion_run_dir`, `started_at`, `ended_at`, `elapsed_seconds`, `exit_code`, `world_spent_at_exit_usd`, `world_budget_exhausted`.
     - `ManifestRunEntry`: `run_id`, `agents`, `seed`, `path` (optional explicit relative path; defaults to `<runs_dir>/<run_id>`), `notes`.
     - `ScalingManifest`: `schema_version`, `sweep_id`, `model`, `mode`, `min_delta_f1`, `target_budget_usd`, `world_budget_usd`, `runs_dir`, `runs: tuple[ManifestRunEntry, ...]`.
     - `TestTrajectoryPoint` & `TestTrajectory` (frozen dataclass definitions used by Slices 2, 3, and 5; exact fields listed in Slice 2).
