@@ -1333,3 +1333,54 @@ def test_modal_volume_isolation_and_resource_specs() -> None:
     assert ws_fn._function_info.memory_mib == 1024
     assert _autoscaler(ws_fn).max_containers == 1
     assert _autoscaler(ws_fn).scaledown_window == 90
+
+
+def test_modal_app_imports_without_world_only_dependencies() -> None:
+    """`modal deploy` locally and non-World containers (eval, docling, gpu_ml) lack `legion` and web deps."""
+    import sys
+
+    project_root = Path(__file__).resolve().parents[1]
+    script = """
+import sys
+
+BLOCKED = frozenset({"legion", "rapidfuzz", "fastapi", "httpx", "starlette"})
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".", 1)[0] in BLOCKED:
+            raise ModuleNotFoundError(f"blocked in test: {fullname}")
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+import services.http_app
+import services.modal_app
+assert services.modal_app.APP_NAME == "cuad-opt-services"
+assert "legion" not in sys.modules
+assert "services.world" not in sys.modules
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(project_root)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(project_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_all_modal_images_set_pythonpath_app() -> None:
+    """Every Modal container image that mounts `/app/services` must set `PYTHONPATH=/app`."""
+    import inspect
+
+    from modal._utils.async_utils import synchronizer
+
+    for name in ("_base_world_image", "_base_eval_image", "_base_docling_image", "_base_gpu_ml_image"):
+        img = synchronizer._translate_in(getattr(modal_app, name))
+        df_fn = inspect.getclosurevars(img._load).nonlocals["dockerfile_function"]
+        env_vars = inspect.getclosurevars(df_fn).nonlocals["vars"]
+        assert env_vars.get("PYTHONPATH") == "/app", f"{name} missing PYTHONPATH=/app: {env_vars}"
