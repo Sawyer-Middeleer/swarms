@@ -19,7 +19,17 @@ Local workspace for running Modal-backed multi-agent swarms with `legion` and `m
 
 - Modal CLI authenticated against your target workspace/profile.
 - `uv` installed locally.
-- An inference API key exported in your shell or project `.env.local` (default starter uses `OPENROUTER_API_KEY`).
+- An inference API key exported in your shell or project `.env.local` (default starter uses `OPENROUTER_API_KEY`; models are configurable in each project's `spec.yaml`).
+
+> **Cloud cost note:** Running live swarms provisions Modal Sandboxes (and, for `cuad-opt`, Modal L4 GPUs) and makes paid inference API calls. Start with `--dry-run`, set conservative `--budget` caps, and stop apps/volumes when finished (see **Retiring a project or clearing Modal** below).
+
+## Fresh clone setup
+
+Bootstrap the pinned upstream `legion/` (with `patches/legion-modal-backend.patch` applied) and `msgboard/` checkouts once after cloning:
+
+```bash
+./scripts/bootstrap.sh
+```
 
 ## Starting a new project
 
@@ -70,3 +80,14 @@ MODAL=(uv run --project ./legion modal)
 ```
 
 To clear the shared Msgboard as well, stop `swarm-msgboard`, delete `swarm-msgboard-state` and `swarm-msgboard-secrets`, and remove `infra/.env.msgboard`.
+
+## Scope, license, and credits
+
+This repository is maintained as a reference workspace and reproducible benchmark (`cuad-opt/`) — bug reports and pull requests are welcome, with no support SLA.
+
+- **This repository:** [Apache License 2.0](LICENSE).
+- **Upstream tools (fetched at pinned commits by `scripts/bootstrap.sh`, not vendored):**
+  - [`huggingface/legion`](https://github.com/huggingface/legion) (subject to upstream terms)
+  - [`huggingface/msgboard`](https://github.com/huggingface/msgboard) (Apache-2.0)
+- **Benchmark dataset (downloaded on demand by `cuad-opt/scripts/prepare_cuad.py`, not committed):**
+  - [CUAD v1 (`theatticusproject/cuad`)](https://huggingface.co/datasets/theatticusproject/cuad) (CC BY 4.0)

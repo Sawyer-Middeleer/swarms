@@ -26,7 +26,7 @@ Windows PowerShell equivalents (run from repo root using Git Bash for bootstrap)
 
 ```powershell
 # If Windows reports "dubious ownership" on the repo directory:
-git config --global --add safe.directory C:/Users/sawmi/swarms
+git config --global --add safe.directory <path-to-swarms>
 
 bash ./scripts/bootstrap.sh
 cd cuad-opt

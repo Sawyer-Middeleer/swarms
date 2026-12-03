@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Bootstrap pinned upstream legion and msgboard
+        run: ./scripts/bootstrap.sh
+
+      - name: Sync cuad-opt dev dependencies
+        working-directory: cuad-opt
+        run: uv sync --frozen --extra dev
+
+      - name: Lint with ruff
+        working-directory: cuad-opt
+        run: uv run --frozen --extra dev ruff check ..
+
+      - name: Run pytest
+        working-directory: cuad-opt
+        env:
+          PYTHONPATH: ".:../legion/src"
+        run: uv run --frozen --extra dev pytest -q

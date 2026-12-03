@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Bootstrap upstream Hugging Face `legion` (with our Modal backend + HTTP 303 patch)
-# and `msgboard` checkouts at pinned commits for local dev or issue-dispatch sandboxes.
+# and `msgboard` checkouts at pinned commits for local dev or CI/sandbox environments.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LEGION_BASE_SHA="6c11b4c"
 MSGBOARD_SHA="f4a33aeae6965e7826d6c4b1410d05f312dfb5b2"

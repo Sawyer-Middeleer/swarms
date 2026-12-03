@@ -2,13 +2,13 @@
 
 ## 1. Contract Unlocked
 
-Adds a **zero-Modal-cost local execution backend** (`--backend local`) alongside the existing Modal cloud backend (`--backend modal`, untouched), so Sawyer can run the exact same `cuad-opt` experiment locally on a Docker + NVIDIA GPU workstation (Ryzen 9 5900X + 32 GB RAM + RTX 3080 10 GB) and pay **only** for external APIs (OpenRouter `inkling-2-mini` + TypeSafe `Jev`).
+Adds a **zero-Modal-cost local execution backend** (`--backend local`) alongside the existing Modal cloud backend (`--backend modal`, untouched), so an operator can run the exact same `cuad-opt` experiment locally on a Docker + NVIDIA GPU workstation (e.g., 32 GB RAM + 10 GB+ VRAM GPU) and pay **only** for external APIs (OpenRouter `inkling-2-mini` + optional TypeSafe `Jev`).
 
 Preserves 100% parity with the cloud experiment contract:
 - **Zero edits to `services/modal_app.py`, `services/world.py`, `infra/msgboard_app.py`, or `legion/`** — cloud deployment keeps working identically and Modal container images never rebuild.
 - **Exact `/vol/data` and `/vol/artifacts` mount parity** inside Docker workers so agent training scripts referencing `/vol/data/train_texts.jsonl` or `CUAD_DATA_DIR` work identically on local and Modal.
 - **Same 7-file v1 run artifact contract** (`run_meta.json` with `"backend": "local"`, `legion_run.json`, `legion_events.jsonl`, `events.jsonl`, `export.json`, `pipeline.bundle`, `test_trajectory.json`) so Slices 2–5 (`eval_test.py`, `timeline.py`, `diagnostics.py`, `analyze_scaling.py`) consume local and cloud runs seamlessly without special cases.
-- **Serialized GPU access (`threading.Lock`)** on the single local GPU (RTX 3080 10 GB VRAM) so concurrent $N=4, 8$ training/Docling/inference calls queue cleanly instead of OOMing.
+- **Serialized GPU access (`threading.Lock`)** on a single local GPU so concurrent $N=4, 8$ training/Docling/inference calls queue cleanly instead of OOMing.
 
 ---
 

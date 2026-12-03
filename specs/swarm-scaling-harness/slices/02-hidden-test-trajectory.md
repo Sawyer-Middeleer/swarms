@@ -10,7 +10,7 @@ Fixes four production hazards in the current `scripts/eval_test.py`:
 3. **Adaptive World budget headroom:** Checks live `remaining_usd` before *every* uncached eval and sends `bump_budget_usd` whenever `remaining_usd < headroom_usd` (instead of bumping only on `idx == 0`).
 4. **Active-run guard & crash-safe checkpointing:** Verifies World's active `run_id` matches `--run-id` (if given) and atomically writes `runs/<run_id>/test_trajectory.json` after each candidate completes.
 
-> **Operational milestone:** Once Slices 1 and 2 land, Sawyer can immediately execute and hidden-test-score the full $N \in \{1, 2, 4, 8\}$ × multi-seed sweep while Slices 3–5 are implemented in parallel.
+> **Operational milestone:** Once Slices 1 and 2 land, an operator can immediately execute and hidden-test-score the full $N \in \{1, 2, 4, 8\}$ × multi-seed sweep while Slices 3–5 are implemented in parallel.
 
 ---
 

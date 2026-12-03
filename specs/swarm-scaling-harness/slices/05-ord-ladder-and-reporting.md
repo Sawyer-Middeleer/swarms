@@ -111,8 +111,8 @@ Create `cuad-opt/tests/test_scaling_ord_ladder.py`:
 
 ### Visual Verification Gate (When `--figures` Is Executed)
 Whenever `scaling/figures.py` renders PNGs (during Slice 5 development with `--extra analysis` or on real sweep data):
-1. **Mandatory independent critique:** Run an unprimed `screenshot-critique` pass on all 4 generated PNGs to check label collisions, legend clipping, axis readability, CI bar visibility, and figure hierarchy before accepting `scaling/figures.py`.
-2. **Non-blocking human preview checkpoint:** Open the 4 PNGs via `preview-shots` (on macOS) or present the paths clearly, allow ~5 min if interactive for taste feedback, then close windows / record decisions in the spec README and proceed without stalling.
+1. **Visual layout review:** Inspect all 4 generated PNGs for label collisions, legend clipping, axis readability, CI bar visibility, and figure hierarchy before accepting `scaling/figures.py`.
+2. **Human preview checkpoint:** Preview or share the 4 PNG paths clearly for review before finalizing layout changes.
 
 ### Final Full-Suite Verification (Once All 5 Slices Land)
 ```bash
@@ -120,12 +120,12 @@ cd cuad-opt
 uv run --frozen --extra dev ruff check ..
 PYTHONPATH=".:../legion/src" uv run --frozen --extra dev pytest -v
 ```
-Inspect the actual generated `scaling_report.md` and `scaling_report.json` from the synthetic sweep fixture before marking the spec ready for `close-spec`.
+Inspect the actual generated `scaling_report.md` and `scaling_report.json` from the synthetic sweep fixture before closing out the spec.
 
 ---
 
 ## 5. Delegated Decisions & Must-Stay-Green
 
-- **Delegated to implementer:** Exact matplotlib axis tick formatting, legend placement, figure dimensions, and Markdown table column alignment (subject to passing `screenshot-critique` for figures).
+- **Delegated to implementer:** Exact matplotlib axis tick formatting, legend placement, figure dimensions, and Markdown table column alignment (subject to visual inspection of rendered figures).
 - **Must stay green:** Full `cuad-opt` test suite (`pytest -v`), `ruff check ..`, `uv.lock` frozen consistency, and zero changes to `services/` or `legion/`.
 - **Human feedback that would change this slice:** Adding/removing default hidden-test F1 milestones (`0.55, 0.60, 0.65, 0.70, 0.72`), changing CI width (90% `[p5, p95]` vs 95%), or adjusting figure panel layout.
