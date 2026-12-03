@@ -29,11 +29,13 @@ Modal-backed Legion + Msgboard swarm and matched-compute scaling harness that op
 
 ## Quickstart
 
+> **Model & optional provider note:** `spec*.yaml` defaults to `thinkingmachines/inkling-2-mini` on OpenRouter; swap `model:` and `pricing:` to use any OpenRouter model. `TYPESAFE_API_KEY` (TypeSafe `Jev`) is optional — omit it to run with OpenRouter + Modal L4 GPU/CPU tooling only.
+
 ```bash
 cd cuad-opt
 
 # 1. Deploy shared `swarm-msgboard` (if needed) + create the 5 split volumes & deploy `cuad-opt-services`
-export OPENROUTER_API_KEY="sk-or-..."    # plus TYPESAFE_API_KEY="..." if using ctx.jev_query()
+export OPENROUTER_API_KEY="sk-or-..."    # optional: TYPESAFE_API_KEY="..." if using ctx.jev_query()
 uv run python scripts/setup_modal.py
 
 # 2. Prepare frozen CUAD splits + `data/train_texts.jsonl` and upload to split volumes
@@ -52,9 +54,9 @@ uv run python scripts/archive_run.py <run_id>
 uv run --extra analysis python scripts/analyze_scaling.py --manifest scaling_manifest.json --out-dir reports/scaling --figures
 ```
 
-## Pre-Sweep Redeploy & Volume Upload Runbook
+## Full Sweep Deployment & Runbook
 
-Run these exact steps post-merge before starting the live `N in {1, 4, 16}` sweep (add `--profile <modal-profile>` if using a non-default Modal profile):
+Run these steps before starting a matched-compute `N in {1, 4, 16}` sweep (add `--profile <modal-profile>` if using a non-default Modal profile):
 
 ```bash
 # 1. Redeploy shared `swarm-msgboard` (dirty-flagged snapshots & resource downsize)

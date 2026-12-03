@@ -28,10 +28,10 @@ You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawy
 
 ## Goal & Scope
 
-Update the `cuad-opt` experiment harness so Sawyer can execute and rigorously analyze a matched-compute **Toby Ord Swarm Scaling** + **Equal-Budget Ladder** sweep ($N \in \{1, 4, 16\}$ agents × multi-seed, matched total agent budget e.g. \$2.00, `no_llm_accuracy` mode on `thinkingmachines/inkling-2-mini`, `min_delta_f1=0.005`) **without expanding experimental scope**.
+Update the `cuad-opt` experiment harness to execute and rigorously analyze a matched-compute **Toby Ord Swarm Scaling** + **Equal-Budget Ladder** sweep ($N \in \{1, 4, 16\}$ agents × multi-seed, matched total agent budget e.g. \$2.00, `no_llm_accuracy` mode on `thinkingmachines/inkling-2-mini`, `min_delta_f1=0.005`) **without expanding experimental scope**.
 
 ### Explicitly Out of Scope
-- Automated multi-run sweep orchestrator loops (Sawyer runs individual single-run `scripts/run.py` commands and tracks them in `scaling_manifest.json`).
+- Automated multi-run sweep orchestrator loops (operators run individual single-run `scripts/run.py` commands and track them in `scaling_manifest.json`).
 - New experimental arms (periodic forgetting / context resets, multi-model / heterogeneous swarms, prompt ablations, Pareto-mode sweeps).
 - Legacy fallback compatibility shims for older archived runs lacking `legion_events.jsonl`, `run_meta.json`, or `test_trajectory.json`.
 - Changes to `cuad-opt/services/` or `legion/` (zero Modal redeployment required).
@@ -159,9 +159,9 @@ Every completed run directory `runs/<run_id>/` MUST contain **all 7 files**:
 
 ## Visual Verification Gate (Optional `--figures` in Slice 5)
 
-Slice 5's core deliverable (JSON/Markdown stats) is pure stdlib and text-verified. Whenever optional matplotlib figures are rendered (`uv run --extra analysis python scripts/analyze_scaling.py ... --figures`), the implementing agent MUST:
-1. Run an independent, unprimed `screenshot-critique` pass on every generated PNG before accepting the figure layout.
-2. Open the rendered PNGs for non-blocking human review via `preview-shots` (if on macOS) or report paths clearly, wait a short window (~5 min) if interactive, then record any decision and proceed without stalling.
+Slice 5's core deliverable (JSON/Markdown stats) is pure stdlib and text-verified. Whenever optional matplotlib figures are rendered (`uv run --extra analysis python scripts/analyze_scaling.py ... --figures`), the implementing contributor should:
+1. Visually inspect every generated PNG for label collisions, clipping, and readability before accepting the figure layout.
+2. Share or preview the rendered PNG paths for human review when interactive.
 
 ---
 
