@@ -607,6 +607,12 @@ def test_eof_flush_strict_non_eof_checksum_and_orphaned_turn_end_ts(tmp_path: Pa
     assert orphaned.start_ts == datetime(2026, 12, 1, 12, 7, tzinfo=UTC).timestamp()
     assert orphaned.end_ts == datetime(2026, 12, 1, 12, 8, tzinfo=UTC).timestamp()
 
+    # Total including EOF flush matches legion_run.json exactly (1.15M input, $0.115) -> MUST also pass!
+    lr_eof_included = _sample_legion_run(cost_usd=0.115, tokens={model_id: {"input": 1_150_000}})
+    _, eof_inc_integrity = parse_legion_turn_segments(ev_path, lr_eof_included)
+    assert eof_inc_integrity.checksum_ok is True
+    assert eof_inc_integrity.usd_delta == pytest.approx(0.0, abs=1e-6)
+
     # Non-EOF deficit masked by EOF flush (+1M > 10k deficit) -> MUST fail!
     lr_bad = _sample_legion_run(cost_usd=0.016, tokens={model_id: {"input": 160_000}})
     _, bad_integrity = parse_legion_turn_segments(ev_path, lr_bad)

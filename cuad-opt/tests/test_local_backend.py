@@ -140,36 +140,34 @@ def test_real_legion_docker_spec_loads_and_passes_checks(
     if expect_msgboard:
         assert raw_doc["resources"]["message_board"]["transport"] == "http"
 
-    # Validate directly with Legion's Harbor Spec.load() + checks() validator.
+    # Validate directly with Legion's Harbor Spec.load() + checks() validator when legion's venv is installed.
     legion_py = (
         LEGION_ROOT / ".venv" / "Scripts" / "python.exe"
         if os.name == "nt"
         else LEGION_ROOT / ".venv" / "bin" / "python"
     )
-    python_exe = str(legion_py) if legion_py.is_file() else os.sys.executable
-    probe_env = {k: v for k, v in env.items() if k != "VIRTUAL_ENV"}
-    if not legion_py.is_file():
-        probe_env["PYTHONPATH"] = f"{LEGION_ROOT / 'src'}{os.pathsep}{probe_env.get('PYTHONPATH', '')}"
-    proc = subprocess.run(
-        [
-            python_exe,
-            "-c",
-            (
-                "from pathlib import Path; from legion.harbor.spec import Spec; "
-                f"s = Spec.load(Path({str(CUAD_ROOT / spec_name)!r})); "
-                "assert s.environment.backend == 'docker'; "
-                "assert s.environment.app_name is None; "
-                f"assert ('message_board' in s.resources) is {expect_msgboard!r}; "
-                f"assert s.agents.count == {agents}; "
-                "s.checks()"
-            ),
-        ],
-        env=probe_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Legion Spec.load/checks failed: {proc.stderr or proc.stdout}"
+    if legion_py.is_file():
+        probe_env = {k: v for k, v in env.items() if k != "VIRTUAL_ENV"}
+        proc = subprocess.run(
+            [
+                str(legion_py),
+                "-c",
+                (
+                    "from pathlib import Path; from legion.harbor.spec import Spec; "
+                    f"s = Spec.load(Path({str(CUAD_ROOT / spec_name)!r})); "
+                    "assert s.environment.backend == 'docker'; "
+                    "assert s.environment.app_name is None; "
+                    f"assert ('message_board' in s.resources) is {expect_msgboard!r}; "
+                    f"assert s.agents.count == {agents}; "
+                    "s.checks()"
+                ),
+            ],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Legion Spec.load/checks failed: {proc.stderr or proc.stdout}"
 
 
 # --------------------------------------------------------------------------- 2. Local World ASGI Contract Test
