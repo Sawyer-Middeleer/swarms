@@ -34,6 +34,13 @@ def analyze_sweep(
     per_run_rows: list[dict[str, Any]] = []
     preflight_warnings: list[str] = []
 
+    seen_backends = sorted({meta.backend for _, _, meta in validated})
+    if len(seen_backends) > 1:
+        preflight_warnings.append(
+            f"Sweep mixes execution backends ({', '.join(seen_backends)}); "
+            "wall-clock speedup comparisons may be confounded by local single-GPU queueing vs Modal parallelism."
+        )
+
     for _, run_dir, meta in validated:
         tl = build_run_timeline(run_dir, strict_checksum=strict_checksum)
         diag = analyze_run_diagnostics(run_dir)
@@ -65,6 +72,7 @@ def analyze_sweep(
                 "run_id": meta.run_id,
                 "agents": meta.agents,
                 "seed": meta.seed,
+                "backend": meta.backend,
                 "stop_reason": meta.stop_reason,
                 "budget_stop": meta.budget_stop,
                 "budget_usd": meta.budget_usd,
@@ -218,13 +226,13 @@ def render_report_markdown(report: dict[str, Any]) -> str:
         [
             "## 1. Run Integrity & Stop-Reason Audit",
             "",
-            "| Run ID | N | Seed | Stop | Agent $ | Overshoot | Tokens (M) | Cache % | World $ | Final Dev F1 | Main Test F1 | Checksum |",
-            "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
+            "| Run ID | N | Seed | Backend | Stop | Agent $ | Overshoot | Tokens (M) | Cache % | World $ | Final Dev F1 | Main Test F1 | Checksum |",
+            "|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
     for r in report["runs"]:
         lines.append(
-            f"| `{r['run_id']}` | {r['agents']} | {r['seed']} | `{r['stop_reason']}` | "
+            f"| `{r['run_id']}` | {r['agents']} | {r['seed']} | `{r.get('backend', 'modal')}` | `{r['stop_reason']}` | "
             f"${r['agent_usd']:.2f} | {r['overshoot_ratio']:.2f}x | {r['agent_total_tokens'] / 1e6:.2f} | "
             f"{r['cache_read_share'] * 100:.1f}% | ${r['world_usd']:.2f} | "
             f"{r['final_dev_f1']:.4f} | {r['final_main_test_f1']:.4f} | {'OK' if r['checksum_ok'] else 'FAIL'} |"

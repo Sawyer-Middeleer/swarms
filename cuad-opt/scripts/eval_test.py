@@ -21,10 +21,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from scaling.launch import DEFAULT_LOCAL_WORLD_PORT, resolve_local_backend_urls  # noqa: E402
 from scaling.schemas import (  # noqa: E402
     ScalingSchemaError,
     TestTrajectory,
     TestTrajectoryPoint,
+    load_run_meta,
     load_test_trajectory,
     save_test_trajectory,
 )
@@ -37,7 +39,7 @@ from scaling.test_eval import (  # noqa: E402
     partition_existing_tests,
     select_trajectory_targets,
 )
-from scripts._common import load_env  # noqa: E402
+from scripts._common import apply_local_stack_tokens, load_env  # noqa: E402
 
 
 def _checkpoint_save(
@@ -70,6 +72,18 @@ def main(argv: list[str] | None = None) -> int:
         description="Evaluate promoted dev trajectory (plus baseline) on hidden test split."
     )
     parser.add_argument("--run-id", default="", help="Optional active World run_id guard")
+    parser.add_argument(
+        "--backend",
+        choices=("modal", "local"),
+        default="",
+        help="Execution backend override (default: inferred from runs/<run-id>/run_meta.json, else 'modal')",
+    )
+    parser.add_argument(
+        "--world-port",
+        type=int,
+        default=DEFAULT_LOCAL_WORLD_PORT,
+        help="Local World HTTP port when backend is 'local' (default: 8781)",
+    )
     parser.add_argument(
         "--candidates",
         nargs="*",
@@ -105,13 +119,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    env = load_env(PROJECT_ROOT, include_msgboard=False)
-    for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
-        if not env.get(req):
-            print(f"Missing {req}.", file=sys.stderr)
-            return 2
+    backend = args.backend
+    if not backend and args.run_id.strip():
+        meta_path = PROJECT_ROOT / "runs" / args.run_id.strip() / "run_meta.json"
+        if meta_path.is_file():
+            try:
+                backend = load_run_meta(meta_path).backend
+            except Exception:
+                backend = "modal"
+    backend = backend or "modal"
 
-    world_url = env["CUAD_WORLD_URL"].rstrip("/")
+    env = load_env(PROJECT_ROOT, include_msgboard=False)
+    if backend == "local":
+        env = apply_local_stack_tokens(env, PROJECT_ROOT)
+        world_url = resolve_local_backend_urls(world_port=args.world_port)["host_world_url"]
+        if not env.get("LEGION_WORLD_ADMIN_TOKEN"):
+            print("Missing LEGION_WORLD_ADMIN_TOKEN. Start `uv run python scripts/local_stack.py up` first.", file=sys.stderr)
+            return 2
+    else:
+        for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
+            if not env.get(req):
+                print(f"Missing {req}.", file=sys.stderr)
+                return 2
+        world_url = env["CUAD_WORLD_URL"].rstrip("/")
+
     headers = {"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]}
 
     with httpx.Client(timeout=600.0, follow_redirects=True) as client:

@@ -4,9 +4,9 @@
 
 You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawyer-Middeleer/swarms`.
 
-- **Status:** Slices 1–5 implemented (`1 CPU / 2 GiB` agent sandboxes in `task/*/task.toml`; zero changes to `cuad-opt/services/`). Slice 6 (`--backend local`) remains optional and stripped until implemented.
-- **Last updated:** 2026-12-01
-- **Exact next pickup point:** Run the `N in {1, 4, 16}` sweep using `scripts/run.py`, `scripts/eval_test.py`, and `scripts/analyze_scaling.py` (or implement optional **[Slice 6 — Local Execution Backend](slices/06-local-execution-backend.md)** if local Docker execution is desired later).
+- **Status:** Slices 1–6 implemented on branch `feat/slice-6-local-backend` (`1 CPU / 2 GiB` agent sandboxes in `task/*/task.toml`; zero changes to `cuad-opt/services/` or `infra/`). Both `--backend modal` (default) and `--backend local` (Docker + local GPU) are supported.
+- **Last updated:** 2026-12-03
+- **Exact next pickup point:** Merge `feat/slice-6-local-backend` via PR, then run the `N in {1, 4, 16}` sweep on Modal (`--backend modal`) or locally (`scripts/local_stack.py --build && scripts/local_stack.py up`, then `scripts/run.py --backend local ...`), followed by `scripts/eval_test.py`, `scripts/archive_run.py`, and `scripts/analyze_scaling.py`.
 - **Active constraints & warnings:**
   - **Hard cutover (no legacy shims).** The new timeline and scaling-analysis modules require the v1 sweep schema (`run_meta.json`, `legion_run.json`, `legion_events.jsonl`, `events.jsonl`, `export.json`, `pipeline.bundle`, `test_trajectory.json`) and fail fast with explicit errors on missing files or invalid schema versions.
   - **Pure stdlib core.** Everything under `cuad-opt/scaling/` except `scaling/figures.py` MUST import zero third-party plotting/numerical libraries (`numpy`, `matplotlib`). Optional plotting lives behind `[project.optional-dependencies] analysis = ["numpy>=1.26", "matplotlib>=3.9"]`.
@@ -20,7 +20,7 @@ You are implementing the `cuad-opt` swarm-scaling harness specification on `Sawy
 - [x] **Slice 3** (`slices/03-token-cost-timeline.md`) — Added `scaling/timeline.py` with exact `legion/controller/health.py` & `prices.py` token/cost parity (pinned by CI parity test), sub-turn `[turn_started, turn_ended]` proration, `spend_ledger` World spend excluding post-run `test-*` rows, and `current_main_test_f1(t)` incumbent trajectories.
 - [x] **Slice 4** (`slices/04-trajectory-diagnostics.md`) — Added `scaling/diagnostics.py` computing dual-channel cross-agent lineage (git ancestry + trained-artifact references) and causal-DAG + linear-`main` EvoTrace code-cycling rates from `export.json` + `pipeline.bundle`.
 - [x] **Slice 5** (`slices/05-ord-ladder-and-reporting.md`) — Added `scaling/ord_ladder.py` (anti-leakage dev-selected Independent Best-of-$k$, pure-stdlib 3×3 OLS Ord $\lambda$, paired stratified seed-cluster bootstrap 90% CIs, censored F1 milestones), `scaling/report.py`, `scaling/figures.py`, and `scripts/analyze_scaling.py`.
-- [ ] **Slice 6 (Optional)** (`slices/06-local-execution-backend.md`) — Optional `--backend local` execution (`local_backend/` + `scripts/local_stack.py` + `spec-*-local.yaml`). Deferred while running all-Modal `N in {1, 4, 16}` sweeps (`--backend` stripped until Slice 6 is built).
+- [x] **Slice 6 (Optional)** (`slices/06-local-execution-backend.md`) — Added `local_backend/` (`world_server.py`, `msgboard_server.py`, `worker_entry.py`, `docker/Dockerfile.{eval,gpu}`), `spec-no-llm-local.yaml`, `spec-acc-n1-local.yaml`, `scripts/local_stack.py`, `--backend local|modal` support across `scaling/{schemas,launch,report}.py` and `scripts/{run,eval_test,archive_run}.py`, and `tests/test_local_backend.py` (with Windows `msvcrt` `fcntl.flock` shim for local Msgboard and zero edits to `services/` or `infra/`).
 
 > **Handoff instruction:** Before ending your pass, update the **Status**, **Last updated**, **Exact next pickup point**, and **Global TODO Checklist** above with the exact commit/PR state and any newly discovered edge cases.
 

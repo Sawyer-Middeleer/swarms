@@ -8,6 +8,7 @@ extend-exclude = [
     "cuad-opt/.cache",
     "cuad-opt/data",
     "cuad-opt/runs",
+    "cuad-opt/local_state",
 ]
 
 [lint]
@@ -15,4 +16,4 @@ select = ["E", "F", "I", "UP", "B"]
 ignore = ["E501"]
 
 [lint.isort]
-known-first-party = ["scaling", "scripts"]
+known-first-party = ["local_backend", "scaling", "scripts"]
