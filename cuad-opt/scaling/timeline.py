@@ -448,30 +448,39 @@ def parse_legion_turn_segments(
     non_eof_usd_delta = round(non_eof_usd - reported_usd, 6)
 
     usd_tol = max(usd_tol_abs, usd_tol_rel * abs(reported_usd))
-    usd_ok = abs(non_eof_usd_delta) <= usd_tol
-    tok_ok = (
+    non_eof_usd_ok = abs(non_eof_usd_delta) <= usd_tol
+    non_eof_tok_ok = (
         non_eof_token_delta.input == 0
         and non_eof_token_delta.output == 0
         and non_eof_token_delta.cache_read == 0
         and non_eof_token_delta.cache_write == 0
     )
+    total_usd_ok = abs(usd_delta) <= usd_tol
+    total_tok_ok = (
+        token_delta.input == 0
+        and token_delta.output == 0
+        and token_delta.cache_read == 0
+        and token_delta.cache_write == 0
+    )
     has_eof_flushes = any(s.source == "eof_flush" for s in segments)
-    checksum_ok = usd_ok and tok_ok
+    eof_total_matched = has_eof_flushes and total_tok_ok and total_usd_ok
+    checksum_ok = (non_eof_usd_ok and non_eof_tok_ok) or eof_total_matched
 
     warnings: list[str] = []
     if has_eof_flushes:
         warnings.append("Flushed assistant message usage from turn(s) cut off at EOF.")
-    if not tok_ok:
-        warnings.append(
-            "Token delta (non-EOF) vs legion_run.json totals: "
-            f"input={non_eof_token_delta.input}, output={non_eof_token_delta.output}, "
-            f"cache_read={non_eof_token_delta.cache_read}, cache_write={non_eof_token_delta.cache_write}"
-        )
-    if not usd_ok:
-        warnings.append(
-            f"Agent USD delta (non-EOF) vs legion_run.json totals: non_eof=${non_eof_usd:.6f}, "
-            f"reported=${reported_usd:.6f} (delta=${non_eof_usd_delta:+.6f}, tol=${usd_tol:.6f})"
-        )
+    if not checksum_ok:
+        if not non_eof_tok_ok and not (has_eof_flushes and total_tok_ok):
+            warnings.append(
+                "Token delta (non-EOF) vs legion_run.json totals: "
+                f"input={non_eof_token_delta.input}, output={non_eof_token_delta.output}, "
+                f"cache_read={non_eof_token_delta.cache_read}, cache_write={non_eof_token_delta.cache_write}"
+            )
+        if not non_eof_usd_ok and not (has_eof_flushes and total_usd_ok):
+            warnings.append(
+                f"Agent USD delta (non-EOF) vs legion_run.json totals: non_eof=${non_eof_usd:.6f}, "
+                f"reported=${reported_usd:.6f} (delta=${non_eof_usd_delta:+.6f}, tol=${usd_tol:.6f})"
+            )
 
     cache_read_share = round(parsed_tokens.cache_read / max(1, parsed_tokens.total_tokens), 6)
     integrity = TimelineIntegrity(
