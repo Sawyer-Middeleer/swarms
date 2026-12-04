@@ -1,0 +1,35 @@
+# Single-agent control run on local Docker containers: pure accuracy (combined_f1)
+name: ${RUN_NAME:-cuad-acc-n1-local}
+compute: local
+harness: pi
+model: thinkingmachines/inkling-2-mini
+# OpenRouter cold list pricing [input, output, cached] USD per 1M tokens (cached=input so matched budget == matched token compute across N)
+pricing: [0.10, 0.40, 0.10]
+inference:
+  urls: [https://openrouter.ai/api/v1]
+  api_key_env: OPENROUTER_API_KEY
+  context_window: 1048576
+  reasoning_effort: low
+task:
+  path: ./task/agent-no-llm
+team_file: ./prompts/team-acc-n1.md
+resources:
+  world:
+    url: ${CUAD_WORLD_URL}
+    token_env: LEGION_WORLD_TOKEN
+    transport: http
+tools: [world.*]
+agents:
+  count: ${AGENT_COUNT:-1}
+environment:
+  backend: docker
+limits:
+  run_timeout_seconds: ${RUN_TIMEOUT_S:-45000}
+  trial_hours: ${TRIAL_HOURS:-16}
+  agent_max_turns: ${AGENT_MAX_TURNS:-50}
+  budget_usd: ${BUDGET_USD:-2.0}
+loop:
+  every: turn_end
+  prompt: "Check world.get_status and world.get_leaderboard. Pick the highest-leverage next hypothesis across your toolkit (TypeSafe Jev via ctx.jev_query, trained GPU/CPU models via world.run_training_job, Docling layout parsing, precision NLP/regex, or ensembling your trained artifacts), verify locally, and submit directly to dev to beat the #1 combined_f1."
+  while:
+    until: ${LOOP_UNTIL:-12h}

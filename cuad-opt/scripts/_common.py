@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -29,6 +30,33 @@ def load_env(project_root: Path | None = None, *, include_msgboard: bool = True)
             for k, v in dotenv_values(p).items():
                 if v is not None and not merged.get(k):
                     merged[k] = v
+    return merged
+
+
+def load_local_stack_tokens(project_root: Path | None = None) -> dict[str, str]:
+    """Load persisted local stack tokens from `<project_root>/local_state/local_tokens.json` if present."""
+    root = Path(project_root) if project_root is not None else PROJECT_ROOT
+    tok_path = root / "local_state" / "local_tokens.json"
+    if not tok_path.is_file():
+        return {}
+    try:
+        raw = json.loads(tok_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v).strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
+
+
+def apply_local_stack_tokens(env: dict[str, str], project_root: Path | None = None) -> dict[str, str]:
+    """Overlay persisted local stack tokens over `.env.local` values while preserving shell `os.environ`."""
+    local_tokens = load_local_stack_tokens(project_root)
+    if not local_tokens:
+        return env
+    merged = dict(env)
+    for key in ("LEGION_WORLD_TOKEN", "LEGION_WORLD_ADMIN_TOKEN", "MSGBOARD_OPERATOR_TOKEN"):
+        if not os.environ.get(key) and local_tokens.get(key):
+            merged[key] = local_tokens[key]
     return merged
 
 

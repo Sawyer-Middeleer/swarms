@@ -40,6 +40,7 @@ REQUIRED_RUN_FILES: tuple[str, ...] = (
 )
 
 VALID_MODES: tuple[str, ...] = ("no_llm_accuracy", "accuracy", "pareto")
+VALID_BACKENDS: tuple[str, ...] = ("modal", "local")
 
 
 class ScalingSchemaError(ValueError):
@@ -152,6 +153,7 @@ class RunMeta(_StrictSchema):
     exit_code: StrictInt
     world_spent_at_exit_usd: StrictFloat
     world_budget_exhausted: StrictBool
+    backend: Literal["modal", "local"] = "modal"
     schema_version: Literal[1] = SCHEMA_VERSION
 
     @field_validator("schema_version", mode="before")

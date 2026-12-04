@@ -32,7 +32,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scaling.launch import (  # noqa: E402
+    DEFAULT_LOCAL_MSGBOARD_PORT,
+    DEFAULT_LOCAL_WORLD_PORT,
     archive_legion_bundle,
+    check_local_memory_warning,
+    resolve_local_backend_urls,
     resolve_spec_and_task,
     snapshot_legion_dirs,
     validate_launch_limits,
@@ -40,7 +44,12 @@ from scaling.launch import (  # noqa: E402
 from scaling.manifest import upsert_manifest_run  # noqa: E402
 from scaling.schemas import ManifestRunEntry, RunMeta, save_run_meta  # noqa: E402
 from scaling.timeline import sum_opt_world_spend_usd  # noqa: E402
-from scripts._common import ensure_pipeline_bundle, load_env, provision_world_bot  # noqa: E402
+from scripts._common import (  # noqa: E402
+    apply_local_stack_tokens,
+    ensure_pipeline_bundle,
+    load_env,
+    provision_world_bot,
+)
 
 
 def _relative_label(path: Path, root: Path) -> str:
@@ -118,8 +127,31 @@ def _resolve_effective_spec_for_legion(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the cuad-opt optimization swarm on Modal.")
-    parser.add_argument("--spec", default="", help="Spec YAML (default: auto-selected by --agents and --mode)")
+    parser = argparse.ArgumentParser(description="Run the cuad-opt optimization swarm on Modal or local Docker.")
+    parser.add_argument(
+        "--backend",
+        choices=("modal", "local"),
+        default="modal",
+        help="Execution backend: 'modal' cloud sandboxes (default) or 'local' Docker + GPU stack",
+    )
+    parser.add_argument(
+        "--world-port",
+        type=int,
+        default=DEFAULT_LOCAL_WORLD_PORT,
+        help="Local World HTTP port when --backend local (default: 8781)",
+    )
+    parser.add_argument(
+        "--msgboard-port",
+        type=int,
+        default=DEFAULT_LOCAL_MSGBOARD_PORT,
+        help="Local Msgboard HTTP port when --backend local (default: 8782)",
+    )
+    parser.add_argument(
+        "--container-host",
+        default="",
+        help="Optional hostname/IP containers use to reach local World/Msgboard (auto-detects WSL2 IP or host.docker.internal)",
+    )
+    parser.add_argument("--spec", default="", help="Spec YAML (default: auto-selected by --agents, --mode, --backend)")
     parser.add_argument("--agents", type=int, default=4)
     parser.add_argument("--seed", type=int, default=1, help="Sweep seed index recorded in run_meta.json and manifest")
     parser.add_argument("--mode", choices=("no_llm_accuracy", "accuracy", "pareto"), default=None)
@@ -140,10 +172,25 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Initial prompt sent to agents (default tailored to N=1 vs swarm)",
     )
-    parser.add_argument("--dry-run", action="store_true", help="Validate spec & limits without touching Modal")
+    parser.add_argument("--dry-run", action="store_true", help="Validate spec & limits without touching Modal or local stack")
     args = parser.parse_args(argv)
 
     env = load_env(PROJECT_ROOT)
+    if args.backend == "local":
+        env = apply_local_stack_tokens(env, PROJECT_ROOT)
+        local_urls = resolve_local_backend_urls(
+            world_port=args.world_port,
+            msgboard_port=args.msgboard_port,
+            container_host=args.container_host.strip() or None,
+        )
+        host_world_url = local_urls["host_world_url"]
+        host_msgboard_url = local_urls["host_msgboard_url"]
+        env["CUAD_WORLD_URL"] = local_urls["container_world_url"]
+        env["MSGBOARD_URL"] = local_urls["container_msgboard_url"]
+    else:
+        host_world_url = env.get("CUAD_WORLD_URL", "").rstrip("/")
+        host_msgboard_url = env.get("MSGBOARD_URL", "").rstrip("/")
+
     reuse_id = args.reuse_run.strip()
 
     effective_mode: str | None = args.mode
@@ -151,16 +198,23 @@ def main(argv: list[str] | None = None) -> int:
     effective_world_budget: float | None = args.world_budget
 
     if reuse_id and not args.dry_run:
-        for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
-            if not env.get(req):
-                print(
-                    f"Missing required env var {req}. Run `uv run python scripts/setup_modal.py` first.",
-                    file=sys.stderr,
-                )
-                return 2
+        if not host_world_url:
+            print(
+                "Missing required env var CUAD_WORLD_URL. Run `uv run python scripts/setup_modal.py` first.",
+                file=sys.stderr,
+            )
+            return 2
+        if not env.get("LEGION_WORLD_ADMIN_TOKEN"):
+            hint = (
+                "Start `uv run python scripts/local_stack.py up` first."
+                if args.backend == "local"
+                else "Run `uv run python scripts/setup_modal.py` first."
+            )
+            print(f"Missing required env var LEGION_WORLD_ADMIN_TOKEN. {hint}", file=sys.stderr)
+            return 2
         with httpx.Client(timeout=60.0, follow_redirects=True) as client:
             st = client.get(
-                f"{env['CUAD_WORLD_URL'].rstrip('/')}/_admin/state",
+                f"{host_world_url}/_admin/state",
                 headers={"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]},
             )
             st.raise_for_status()
@@ -227,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             run_timeout_s=args.timeout,
             trial_hours=args.trial_hours,
             agent_max_turns=args.agent_max_turns,
+            backend=args.backend,
         )
     except ValueError as exc:
         print(f"Invalid launch configuration: {exc}", file=sys.stderr)
@@ -236,9 +291,14 @@ def main(argv: list[str] | None = None) -> int:
         PROJECT_ROOT,
         agents=args.agents,
         mode=resolved_mode,
+        backend=args.backend,
         spec_arg=args.spec.strip() or None,
         task_dir_arg=args.task_dir.strip() or None,
     )
+    if args.backend == "local":
+        mem_warn = check_local_memory_warning(args.agents, task_dir)
+        if mem_warn:
+            print(mem_warn, file=sys.stderr)
     run_id = (
         reuse_id
         or args.run_id.strip()
@@ -284,10 +344,19 @@ def main(argv: list[str] | None = None) -> int:
         parse_env.setdefault("CUAD_WORLD_URL", "https://example.invalid")
         parse_env.setdefault("LEGION_WORLD_TOKEN", "dryrun-world-token")
         print(
-            f"[dry-run] run_id={run_id} agents={args.agents} seed={args.seed} mode={resolved_mode} "
+            f"[dry-run] run_id={run_id} backend={args.backend} agents={args.agents} seed={args.seed} mode={resolved_mode} "
             f"spec={_relative_label(spec_path, PROJECT_ROOT)} task_dir={_relative_label(task_dir, PROJECT_ROOT)} "
             f"msgboard={has_msgboard}"
         )
+        if args.backend == "local":
+            print(
+                f"[dry-run] local urls: host_world={host_world_url} container_world={parse_env['CUAD_WORLD_URL']}"
+                + (
+                    f" host_msgboard={host_msgboard_url} container_msgboard={parse_env['MSGBOARD_URL']}"
+                    if has_msgboard
+                    else ""
+                )
+            )
         print(
             f"[dry-run] limits: budget_usd=${args.agent_budget:.2f} world_budget=${resolved_world_budget:.2f} "
             f"loop_until={args.loop_until} timeout={args.timeout}s trial_hours={args.trial_hours:g} "
@@ -325,7 +394,12 @@ def main(argv: list[str] | None = None) -> int:
     live_required = [*required_env, "LEGION_WORLD_ADMIN_TOKEN"]
     for req in live_required:
         if not env.get(req):
-            print(f"Missing required env var {req}. Run `uv run python scripts/setup_modal.py` first.", file=sys.stderr)
+            hint = (
+                "Start `uv run python scripts/local_stack.py up` first."
+                if args.backend == "local"
+                else "Run `uv run python scripts/setup_modal.py` first."
+            )
+            print(f"Missing required env var {req}. {hint}", file=sys.stderr)
             return 2
 
     run_out = PROJECT_ROOT / "runs" / run_id
@@ -341,18 +415,18 @@ def main(argv: list[str] | None = None) -> int:
                     f"(mode={resolved_mode}, min_delta_f1={resolved_min_delta}, budget=${resolved_world_budget:.2f})..."
                 )
                 mr = client.post(
-                    f"{env['MSGBOARD_URL'].rstrip('/')}/_admin/reset",
+                    f"{host_msgboard_url}/_admin/reset",
                     headers={"Authorization": f"Bearer {env['MSGBOARD_OPERATOR_TOKEN']}"},
                     json={"run_id": run_id, "wipe": True},
                 )
                 mr.raise_for_status()
-                bot_headers = provision_world_bot(client, env["MSGBOARD_URL"], env["MSGBOARD_OPERATOR_TOKEN"])
+                bot_headers = provision_world_bot(client, host_msgboard_url, env["MSGBOARD_OPERATOR_TOKEN"])
             else:
                 print(
                     f"[{run_id}] Seeding WorldService (solo N=1, no Msgboard; "
                     f"mode={resolved_mode}, min_delta_f1={resolved_min_delta}, budget=${resolved_world_budget:.2f})..."
                 )
-            world_url = env["CUAD_WORLD_URL"].rstrip("/")
+            world_url = host_world_url
             admin_headers = {"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]}
             wr = client.post(
                 f"{world_url}/_admin/reset",
@@ -429,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[{run_id}] Exporting World leaderboard, spend ledger, and pipeline bundle...")
     with httpx.Client(timeout=180.0, follow_redirects=True) as client:
         exp = client.get(
-            f"{env['CUAD_WORLD_URL'].rstrip('/')}/_admin/export",
+            f"{host_world_url}/_admin/export",
             headers={"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]},
         )
         exp.raise_for_status()
@@ -476,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         exit_code=int(proc.returncode),
         world_spent_at_exit_usd=round(world_spent, 6),
         world_budget_exhausted=world_exhausted,
+        backend=args.backend,
     )
     save_run_meta(run_out / "run_meta.json", meta)
 

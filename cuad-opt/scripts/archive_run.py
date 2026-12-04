@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -21,10 +22,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scaling.launch import archive_legion_bundle  # noqa: E402
+from scaling.launch import (  # noqa: E402
+    DEFAULT_LOCAL_MSGBOARD_PORT,
+    DEFAULT_LOCAL_WORLD_PORT,
+    archive_legion_bundle,
+    resolve_local_backend_urls,
+)
 from scaling.schemas import RunMeta, load_run_meta, save_run_meta  # noqa: E402
 from scaling.timeline import sum_opt_world_spend_usd  # noqa: E402
-from scripts._common import load_env  # noqa: E402
+from scripts._common import apply_local_stack_tokens, load_env  # noqa: E402
 
 ARTIFACTS_VOL_NAME = "cuad-opt-artifacts"
 
@@ -34,22 +40,42 @@ def main(argv: list[str] | None = None) -> int:
         description="Archive complete World export, Legion events, Msgboard logs, and artifact source files."
     )
     parser.add_argument("run_id")
+    parser.add_argument(
+        "--backend",
+        choices=("modal", "local"),
+        default="",
+        help="Execution backend override (default: inferred from runs/<run_id>/run_meta.json, else 'modal')",
+    )
+    parser.add_argument("--world-port", type=int, default=DEFAULT_LOCAL_WORLD_PORT)
+    parser.add_argument("--msgboard-port", type=int, default=DEFAULT_LOCAL_MSGBOARD_PORT)
     parser.add_argument("--skip-msgboard", action="store_true")
     parser.add_argument("--force", action="store_true", help="Archive even if World active run_id differs")
     args = parser.parse_args(argv)
-
-    env = load_env(PROJECT_ROOT)
-    for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
-        if not env.get(req):
-            print(f"Missing required env var {req}.", file=sys.stderr)
-            return 2
 
     run_dir = PROJECT_ROOT / "runs" / args.run_id
     existing_meta: RunMeta | None = None
     if (run_dir / "run_meta.json").is_file():
         existing_meta = load_run_meta(run_dir)
 
-    world_url = env["CUAD_WORLD_URL"].rstrip("/")
+    backend = args.backend or (existing_meta.backend if existing_meta is not None else "modal")
+
+    env = load_env(PROJECT_ROOT)
+    if backend == "local":
+        env = apply_local_stack_tokens(env, PROJECT_ROOT)
+        local_urls = resolve_local_backend_urls(world_port=args.world_port, msgboard_port=args.msgboard_port)
+        world_url = local_urls["host_world_url"]
+        mb_base_url = local_urls["host_msgboard_url"]
+        if not env.get("LEGION_WORLD_ADMIN_TOKEN"):
+            print("Missing required env var LEGION_WORLD_ADMIN_TOKEN.", file=sys.stderr)
+            return 2
+    else:
+        for req in ("CUAD_WORLD_URL", "LEGION_WORLD_ADMIN_TOKEN"):
+            if not env.get(req):
+                print(f"Missing required env var {req}.", file=sys.stderr)
+                return 2
+        world_url = env["CUAD_WORLD_URL"].rstrip("/")
+        mb_base_url = env.get("MSGBOARD_URL", "").rstrip("/")
+
     admin_hdrs = {"X-World-Token": env["LEGION_WORLD_ADMIN_TOKEN"]}
 
     with httpx.Client(timeout=180.0, follow_redirects=True) as client:
@@ -72,8 +98,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{args.run_id}] Saved fresh World export -> {run_dir}")
 
         skip_mb = args.skip_msgboard or (existing_meta is not None and existing_meta.agents == 1)
-        if not skip_mb and env.get("MSGBOARD_URL") and env.get("MSGBOARD_OPERATOR_TOKEN"):
-            mb_url = env["MSGBOARD_URL"].rstrip("/")
+        if not skip_mb and mb_base_url and env.get("MSGBOARD_OPERATOR_TOKEN"):
+            mb_url = mb_base_url
             mb_hdrs = {"Authorization": f"Bearer {env['MSGBOARD_OPERATOR_TOKEN']}"}
             ch_r = client.get(f"{mb_url}/v1/channels", headers=mb_hdrs)
             ch_r.raise_for_status()
@@ -153,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     out_root = run_dir / "artifacts_src"
     out_root.mkdir(parents=True, exist_ok=True)
     profile_args = ["--profile", env["MODAL_PROFILE"]] if env.get("MODAL_PROFILE") else []
+    local_artifacts_root = PROJECT_ROOT / "local_state" / "artifacts"
     count = 0
     for a in exp.get("artifacts", []):
         name = a["artifact_name"]
@@ -160,24 +187,30 @@ def main(argv: list[str] | None = None) -> int:
             if f.endswith((".py", ".json")) and "tokenizer" not in f:
                 dst = out_root / name / f
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                proc = subprocess.run(
-                    [
-                        "uv",
-                        "run",
-                        "modal",
-                        "volume",
-                        "get",
-                        ARTIFACTS_VOL_NAME,
-                        f"/{args.run_id}/{name}/{f}",
-                        str(dst),
-                        "--force",
-                        *profile_args,
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if proc.returncode == 0:
-                    count += 1
+                if backend == "local":
+                    src = local_artifacts_root / args.run_id / name / f
+                    if src.is_file():
+                        shutil.copy2(src, dst)
+                        count += 1
+                else:
+                    proc = subprocess.run(
+                        [
+                            "uv",
+                            "run",
+                            "modal",
+                            "volume",
+                            "get",
+                            ARTIFACTS_VOL_NAME,
+                            f"/{args.run_id}/{name}/{f}",
+                            str(dst),
+                            "--force",
+                            *profile_args,
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if proc.returncode == 0:
+                        count += 1
     print(f"[{args.run_id}] Archived {count} artifact source/meta files -> {out_root}")
     print(
         f"[{args.run_id}] Summary: dev={len(exp.get('dev_leaderboard', []))} "

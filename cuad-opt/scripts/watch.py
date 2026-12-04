@@ -27,11 +27,16 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts._common import load_env  # noqa: E402
+from scaling.launch import DEFAULT_LOCAL_WORLD_PORT, resolve_local_backend_urls  # noqa: E402
+from scripts._common import apply_local_stack_tokens, load_env  # noqa: E402
 
 
-def _load_world_creds() -> tuple[str, str]:
+def _load_world_creds(backend: str = "modal", world_port: int = DEFAULT_LOCAL_WORLD_PORT) -> tuple[str, str]:
     env = load_env(PROJECT_ROOT, include_msgboard=False)
+    if backend == "local":
+        env = apply_local_stack_tokens(env, PROJECT_ROOT)
+        world_url = resolve_local_backend_urls(world_port=world_port)["host_world_url"]
+        return world_url, env["LEGION_WORLD_ADMIN_TOKEN"].strip()
     return env["CUAD_WORLD_URL"].strip().rstrip("/"), env["LEGION_WORLD_ADMIN_TOKEN"].strip()
 
 
@@ -416,7 +421,7 @@ setInterval(refresh, 10000);
 """
 
 
-def _create_web_app():
+def _create_web_app(backend: str = "modal", world_port: int = DEFAULT_LOCAL_WORLD_PORT):
     from fastapi import FastAPI
     from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -428,23 +433,28 @@ def _create_web_app():
 
     @app.get("/api/state")
     def api_state():
-        world_url, admin_token = _load_world_creds()
+        if backend == "modal" and world_port == DEFAULT_LOCAL_WORLD_PORT:
+            world_url, admin_token = _load_world_creds()
+        else:
+            world_url, admin_token = _load_world_creds(backend=backend, world_port=world_port)
         return JSONResponse(_fetch_state(world_url, admin_token))
 
     return app
 
 
-def _serve_web(port: int) -> int:
+def _serve_web(port: int, backend: str = "modal", world_port: int = DEFAULT_LOCAL_WORLD_PORT) -> int:
     import uvicorn
 
-    app = _create_web_app()
-    print(f"Serving live cuad-opt dashboard at http://127.0.0.1:{port}", flush=True)
+    app = _create_web_app(backend=backend, world_port=world_port)
+    print(f"Serving live cuad-opt dashboard at http://127.0.0.1:{port} (backend={backend})", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Watch live cuad-opt leaderboard.")
+    parser.add_argument("--backend", choices=("modal", "local"), default="modal")
+    parser.add_argument("--world-port", type=int, default=DEFAULT_LOCAL_WORLD_PORT)
     parser.add_argument("--interval", type=float, default=15.0)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--web", action="store_true", help="Serve live browser dashboard on localhost")
@@ -452,9 +462,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.web:
-        return _serve_web(args.port)
+        return _serve_web(args.port, backend=args.backend, world_port=args.world_port)
 
-    world_url, admin_token = _load_world_creds()
+    world_url, admin_token = _load_world_creds(backend=args.backend, world_port=args.world_port)
     while True:
         state = _fetch_state(world_url, admin_token)
         if not args.once:

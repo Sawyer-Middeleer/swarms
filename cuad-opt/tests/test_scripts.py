@@ -342,7 +342,7 @@ def test_common_load_env_precedence(tmp_path: Path, monkeypatch) -> None:
     assert env["FROM_MSGBOARD"] == "msg_only"
 
 
-def test_run_py_dry_run_does_not_mutate_bundle_and_rejects_backend_flag(tmp_path: Path, monkeypatch) -> None:
+def test_run_py_dry_run_does_not_mutate_bundle_and_rejects_invalid_backend(tmp_path: Path, monkeypatch) -> None:
     run_mod = importlib.import_module("scripts.run")
     fake_proj = tmp_path / "cuad_proj"
     bundle = fake_proj / "task" / "agent-no-llm" / "environment" / "pipeline.bundle"
@@ -371,7 +371,7 @@ def test_run_py_dry_run_does_not_mutate_bundle_and_rejects_backend_flag(tmp_path
     assert bundle.read_bytes() == b"ORIGINAL_BUNDLE"
 
     with pytest.raises(SystemExit) as exc_info:
-        run_mod.main(["--agents", "1", "--backend", "local", "--dry-run"])
+        run_mod.main(["--agents", "1", "--backend", "invalid", "--dry-run"])
     assert exc_info.value.code == 2
 
 
