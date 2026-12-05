@@ -964,3 +964,58 @@ def test_detect_local_container_host_uses_wsl_ip_and_respects_override(monkeypat
     override_urls = resolve_local_backend_urls(container_host="host.docker.internal")
     assert override_urls["container_world_url"] == "http://host.docker.internal:8781"
 
+
+def test_ensure_pipeline_bundle_normalizes_crlf_to_lf(tmp_path: Path) -> None:
+    """Starter pipeline bundles must store LF text blobs even when checked out with CRLF on Windows."""
+    from scripts._common import ensure_pipeline_bundle
+
+    pipe_dir = tmp_path / "pipeline"
+    (pipe_dir / "cuad_pipeline").mkdir(parents=True)
+    (pipe_dir / "pyproject.toml").write_bytes(b"[project]\r\nname = 'cuad-pipeline'\r\n")
+    (pipe_dir / "cuad_pipeline" / "extract.py").write_bytes(
+        b'"""v0 baseline."""\r\ndef extract():\r\n    return {}\r\n'
+    )
+    bin_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    (pipe_dir / "cuad_pipeline" / "asset.bin").write_bytes(bin_bytes)
+
+    bundle = tmp_path / "pipeline.bundle"
+    sha = ensure_pipeline_bundle(bundle, pipeline_dir=pipe_dir)
+    assert len(sha) == 40
+
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-c", "core.autocrlf=false", str(bundle), str(clone)], check=True, capture_output=True)
+
+    py_blob = subprocess.run(
+        ["git", "-C", str(clone), "show", "HEAD:cuad_pipeline/extract.py"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert b"\r" not in py_blob
+    assert py_blob == b'"""v0 baseline."""\ndef extract():\n    return {}\n'
+
+    bin_blob = subprocess.run(
+        ["git", "-C", str(clone), "show", "HEAD:cuad_pipeline/asset.bin"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert bin_blob == bin_bytes
+
+    lf_patch = (
+        "diff --git a/cuad_pipeline/extract.py b/cuad_pipeline/extract.py\n"
+        "--- a/cuad_pipeline/extract.py\n"
+        "+++ b/cuad_pipeline/extract.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        ' """v0 baseline."""\n'
+        " def extract():\n"
+        "-    return {}\n"
+        '+    return {"ok": True}\n'
+    )
+    chk = subprocess.run(
+        ["git", "-C", str(clone), "apply", "--check", "-"],
+        input=lf_patch.encode("utf-8"),
+        capture_output=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr.decode("utf-8", errors="replace")
+
+
