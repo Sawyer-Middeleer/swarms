@@ -983,7 +983,11 @@ def test_ensure_pipeline_bundle_normalizes_crlf_to_lf(tmp_path: Path) -> None:
     assert len(sha) == 40
 
     clone = tmp_path / "clone"
-    subprocess.run(["git", "clone", "-c", "core.autocrlf=false", str(bundle), str(clone)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "clone", "-b", "main", "-c", "core.autocrlf=false", str(bundle), str(clone)],
+        check=True,
+        capture_output=True,
+    )
 
     py_blob = subprocess.run(
         ["git", "-C", str(clone), "show", "HEAD:cuad_pipeline/extract.py"],
