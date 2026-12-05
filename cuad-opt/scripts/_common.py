@@ -60,6 +60,23 @@ def apply_local_stack_tokens(env: dict[str, str], project_root: Path | None = No
     return merged
 
 
+def _normalize_tree_lf(root: Path) -> None:
+    """Normalize CRLF/CR line endings to LF for UTF-8 text files so bundles match Linux containers."""
+    for path in root.rglob("*"):
+        if not path.is_file() or ".git" in path.parts:
+            continue
+        raw = path.read_bytes()
+        if b"\x00" in raw or b"\r" not in raw:
+            continue
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if normalized != raw:
+            path.write_bytes(normalized)
+
+
 def ensure_pipeline_bundle(
     out_path: Path = DEFAULT_TASK_BUNDLE,
     ref: str = "HEAD",
@@ -87,7 +104,9 @@ def ensure_pipeline_bundle(
     with tempfile.TemporaryDirectory(prefix="cuad-bundle-") as tmp:
         work = Path(tmp) / "pipeline"
         shutil.copytree(pipeline_dir, work, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        _normalize_tree_lf(work)
         subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "core.autocrlf", "false"], check=True)
         subprocess.run(["git", "-C", str(work), "config", "user.name", "cuad-opt"], check=True)
         subprocess.run(["git", "-C", str(work), "config", "user.email", "ops@cuad-opt.local"], check=True)
         subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
